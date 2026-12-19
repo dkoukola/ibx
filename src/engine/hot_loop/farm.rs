@@ -971,10 +971,10 @@ pub(crate) struct FarmState {
     /// The contracts whose top of book was acknowledged: their generic
     /// ticks go at once.
     top_confirmed: Vec<InstrumentId>,
-    /// The last request parameters of each contract (conId): minimum tick,
+    /// The last request parameters of each book (conId, EARLY): minimum tick,
     /// BBO exchange, permissions. The reference's record of the contract
     /// keeps them after its requests ended (ibx#444).
-    pub(crate) con_params: std::collections::HashMap<i64, (f64, String, i64)>,
+    pub(crate) con_params: std::collections::HashMap<(i64, bool), (f64, String, i64)>,
     /// The request parameters of a contract's last entry, from its
     /// acknowledgement, with no minimum tick: given when its bid/ask entry
     /// is then refused (ibx#650).
@@ -1516,8 +1516,8 @@ impl FarmState {
                 // the real-time one, the same value in both acknowledgements).
                 if self.status.iter().any(|e| e.frozen == Some(instrument)) {
                     params.snapshot_permissions = 0;
-                } else if let Some(con_id) = context.market.con_id(instrument) {
-                    self.con_params.insert(con_id, (params.min_tick, params.bbo_exchange.clone(), params.snapshot_permissions as i64));
+                } else if let Some(key) = context.market.book_key(instrument) {
+                    self.con_params.insert(key, (params.min_tick, params.bbo_exchange.clone(), params.snapshot_permissions as i64));
                 }
                 shared.market.push_tick_req_params(params);
             }
@@ -1546,6 +1546,8 @@ impl FarmState {
         use crate::md_events::{field::*, MdStep};
         let Some(con_id) = context.market.con_id(instrument) else { return };
         let Some(kept) = context.market.take_kept(con_id) else { return };
+        // Discard the pre-weekend quote rather than replaying it on Sunday.
+        if context.market.exchange(instrument) == "EARLY" { return; }
         let q = context.quote(instrument);
         // Data came already: the kept values are older.
         if q.bid != 0 || q.ask != 0 {
@@ -2185,9 +2187,18 @@ impl FarmState {
         // asked without a conId has a slot of its own, apart from the slot
         // its orders registered before (ibx#487, premarket_order_types of
         // 28/09/2026: the trade fields went to the orders' slot).
-        let subscribed = context.market.active_instruments()
-            .filter(|&(id, c)| c == con_id && self.has_md_subscription(id))
-            .map(|(id, _)| id).next();
+        // A setup identifies a farm and a conId, not the venue. Don't
+        // guess between different books on the same farm.
+        let mut last = self.md_entries.iter().filter(|e| e.req_type == "443" && e.con_id == parts[0]).peekable();
+        let subscribed = if last.peek().is_some() {
+            let mut here = last.filter(|e| e.farm == self.rx_farm);
+            let Some(first) = here.next() else { return };
+            let key = context.market.book_key(first.instrument);
+            if here.any(|e| context.market.book_key(e.instrument) != key) { return; }
+            Some(first.instrument)
+        } else {
+            context.market.instruments_of(con_id).find(|&id| self.has_md_subscription(id))
+        };
         if let Some(instrument) = subscribed.or_else(|| context.market.instrument_by_con_id(con_id)) {
             // A trade stream tag, kept apart from the quote tags (#292),
             // with the tick and the size increment (when present, ibx#287)
@@ -2744,11 +2755,11 @@ impl FarmState {
                 // 10.51, paper, 14/10/2026, RY on TSE).
                 self.md_resub_info.retain(|(id, ..)| *id != instrument);
                 let con_id = context.market.con_id(instrument);
-                if let Some(c) = con_id {
-                    context.delayed_contracts.insert(c);
+                if let Some(key) = context.market.book_key(instrument) {
+                    context.delayed_contracts.insert(key);
                 }
                 let description = con_id.and_then(|c| context.depth_descriptions.get(&c).cloned()).unwrap_or_default();
-                let kept_params = con_id.and_then(|c| self.con_params.get(&c).cloned());
+                let kept_params = context.market.book_key(instrument).and_then(|k| self.con_params.get(&k).cloned());
                 shared.market.push_md_reject(crate::bridge::MdReject::DelayedFallback {
                     instrument, description, farm_text: farm_text.clone(), kept_params,
                 });
@@ -2776,7 +2787,7 @@ impl FarmState {
                 self.md_resub_info.retain(|(id, ..)| *id != instrument);
                 let con_id = context.market.con_id(instrument);
                 let description = con_id.and_then(|c| context.depth_descriptions.get(&c).cloned()).unwrap_or_default();
-                let kept_params = con_id.and_then(|c| self.con_params.get(&c).cloned());
+                let kept_params = context.market.book_key(instrument).and_then(|k| self.con_params.get(&k).cloned());
                 // One side refused when the other was confirmed (its entry
                 // no longer waits for its acknowledgement): the reference
                 // names the side refused first (ibx#650; paper, 16/10/2026,
@@ -4807,6 +4818,43 @@ mod tests {
         farm.instrument_md_reqs.push((md, vec![11, 12]));
         farm.handle_ticker_setup(b"8=O\x0135=L\x01265598,0.01,186,,1", &mut context);
         assert_eq!(context.market.route_farm_tag(farm.rx_farm, 186).map(|r| r.instrument), Some(md));
+    }
+
+    #[test]
+    fn early_ack_discards_friday_book_before_smart_reopens() {
+        let shared = SharedState::new();
+        let mut farm = FarmState::new();
+        let mut context = Context::new();
+        let friday = context.market.register(265598);
+        context.market.quote_mut(friday).bid = 42;
+        context.market.unregister(friday);
+        let early = context.market.try_register_order(265598, "EARLY").unwrap();
+        farm.give_kept_quote(early, &mut context, &shared);
+        assert_eq!(context.market.quote(early).bid, 0);
+        context.market.unregister(early);
+        let sunday = context.market.register(265598);
+        farm.give_kept_quote(sunday, &mut context, &shared);
+        assert_eq!(context.market.quote(sunday).bid, 0);
+    }
+
+    #[test]
+    fn early_and_smart_trade_tags_use_the_receiving_farm() {
+        let mut farm = FarmState::new();
+        let mut context = Context::new();
+        let smart = context.market.register(265598);
+        let early = context.market.try_register_order(265598, "EARLY").unwrap();
+        for (instrument, venue, id) in [(smart, "BEST", 0), (early, "EARLY", 1)] {
+            farm.md_entries.push(MdEntry {
+                instrument, req_id: id as u32, exchange: venue.into(), con_id: "265598".into(), farm: id,
+                sec_type: "CS".into(), req_type: "443", mode_9887: 0, snapshot: false,
+            });
+        }
+        farm.rx_farm = 1;
+        farm.handle_ticker_setup(b"8=O\x0135=L\x01265598,0.01,186,,1", &mut context);
+        assert_eq!(context.market.instrument_by_farm_tag(1, 186), Some(early));
+        farm.md_entries[0].farm = 1;
+        farm.handle_ticker_setup(b"8=O\x0135=L\x01265598,0.01,187,,1", &mut context);
+        assert_eq!(context.market.instrument_by_farm_tag(1, 187), None);
     }
 
     // ibx#674 (the reference 10.51, paper, 14/10/2026, RY on TSE): a stock

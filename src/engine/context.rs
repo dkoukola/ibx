@@ -435,7 +435,7 @@ pub struct Context {
     /// Contracts refused for want of an API subscription with delayed data
     /// available: a later request in delayed mode is asked delayed at once
     /// (ibx#674).
-    pub(crate) delayed_contracts: std::collections::HashSet<i64>,
+    pub(crate) delayed_contracts: std::collections::HashSet<(i64, bool)>,
     /// The logon's algo providers (ibx#505).
     pub(crate) algo_providers: Vec<String>,
     /// The account's order presets by security type: the time in force

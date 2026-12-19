@@ -1770,8 +1770,9 @@ pub struct ClientCore {
     /// Contracts the server refused with "delayed market data available"
     /// (354): the reference's record keeps "not subscribed, delayed
     /// available", so a new request gets 10168 or goes delayed at once
-    /// (ibx#444).
-    pub md_delayed_known: Mutex<HashSet<i64>>,
+    /// (ibx#444). SMART and directed venues may have different permissions
+    /// on the same contract (observed SMART 10089, EARLY live on AAPL).
+    pub md_delayed_known: Mutex<HashSet<(i64, bool)>>,
     /// The contracts whose data is frozen (ibx#447): real-time slot ->
     /// frozen slot, where their requests are while it lasts.
     pub md_frozen: Mutex<HashMap<InstrumentId, InstrumentId>>,
@@ -1792,8 +1793,7 @@ pub struct ClientCore {
     /// (reqId, when its contract is looked at, conId), oldest first
     /// (10197, ibx#444); their count is read without the lock.
     md_no_data: Mutex<Vec<(i64, std::time::Instant, i64)>>,
-    /// The conId the engine found for the slots of requests sent without
-    /// one (ibx#444).
+    /// The conId of each book, including requests resolved by the engine (ibx#444).
     md_slot_con_ids: Mutex<HashMap<InstrumentId, i64>>,
     /// The slots of requests given without a conId whose lookup this
     /// client has not seen answered, and the requests cancelled meanwhile,
@@ -2883,6 +2883,9 @@ impl ClientCore {
         self.req_to_instrument.lock().unwrap().clear();
         self.instrument_to_req.lock().unwrap().clear();
         self.con_id_to_instrument.lock().unwrap().clear();
+        self.md_delayed_known.lock().unwrap().clear();
+        self.slot_exchanges.lock().unwrap().clear();
+        self.order_slots.lock().unwrap().clear();
         self.last_quotes.lock().unwrap().clear();
         *self.md_reader.lock().unwrap() = md_stream::MdReader::new();
         self.md_joins_waiting.store(0, Ordering::Release);
@@ -3023,13 +3026,14 @@ impl ClientCore {
             other => other.to_string(),
         };
         let main = self.con_id_to_instrument.lock().unwrap().get(&con_id).copied();
-        let Some(main) = main else {
-            return self.find_or_register_instrument(control_tx, con_id, symbol, exchange, sec_type);
-        };
         let wanted = venue(exchange);
-        let registered = self.slot_exchanges.lock().unwrap().get(&main).cloned().unwrap_or_else(|| "SMART".to_string());
-        if exchange.is_empty() || wanted == registered {
-            return Ok(main);
+        if let Some(main) = main {
+            let registered = self.slot_exchanges.lock().unwrap().get(&main).cloned().unwrap_or_else(|| "SMART".to_string());
+            if exchange.is_empty() || wanted == registered {
+                return Ok(main);
+            }
+        } else if wanted != "EARLY" {
+            return self.find_or_register_instrument(control_tx, con_id, symbol, exchange, sec_type);
         }
         if let Some(&id) = self.order_slots.lock().unwrap().get(&(con_id, wanted.clone())) {
             return Ok(id);
@@ -3083,6 +3087,12 @@ impl ClientCore {
             other => other.to_string(),
         };
         self.slot_exchanges.lock().unwrap().insert(id, venue);
+    }
+
+    fn md_permission_key(&self, instrument: InstrumentId) -> Option<(i64, bool)> {
+        let con_id = *self.md_slot_con_ids.lock().unwrap().get(&instrument)?;
+        let early = self.slot_exchanges.lock().unwrap().get(&instrument).is_some_and(|s| s == "EARLY");
+        Some((con_id, early))
     }
 
     // ── Subscription management ──
@@ -3205,6 +3215,7 @@ impl ClientCore {
                 control_tx.send(by_symbol(None)).map_err(|e| format!("Engine stopped: {}", e))?;
             }
             // Its lookup on its way (ibx#662).
+            self.note_slot_exchange(instrument_id, exchange);
             self.md_lookup_pending.lock().unwrap().insert(instrument_id);
             return attach(instrument_id, false);
         }
@@ -3214,7 +3225,8 @@ impl ClientCore {
         // client has not enabled delayed data, and is removed; else it
         // observes delayed data at once (marketDataType 3, no 10167), with
         // delayed entries (ibx#444).
-        let delayed_known = self.md_delayed_known.lock().unwrap().contains(&con_id);
+        let early = exchange.eq_ignore_ascii_case("EARLY");
+        let delayed_known = self.md_delayed_known.lock().unwrap().contains(&(con_id, early));
         if delayed_known && !self.md_modes.lock().unwrap().delayed {
             shared.orders.push_order_error(req_id, MD_DELAYED_NOT_ENABLED.0, MD_DELAYED_NOT_ENABLED.1.to_string());
             return Ok(None);
@@ -3225,7 +3237,7 @@ impl ClientCore {
         // which adds the streaming entries; so does a request with a mode
         // of `req_mkt_data_ex`, an extension the reference has not.
         let running = self.con_id_to_instrument.lock().unwrap().get(&con_id).copied().filter(|iid| {
-            if mode_9887 != 0 {
+            if mode_9887 != 0 || early {
                 return false;
             }
             let observers = self.instrument_to_req.lock().unwrap();
@@ -3280,7 +3292,10 @@ impl ClientCore {
             control_tx.send(subscribe(None)).map_err(|e| format!("Engine stopped: {}", e))?;
         }
 
-        self.con_id_to_instrument.lock().unwrap().insert(con_id, instrument_id);
+        if !early {
+            self.con_id_to_instrument.lock().unwrap().insert(con_id, instrument_id);
+        }
+        self.md_slot_con_ids.lock().unwrap().insert(instrument_id, con_id);
         self.note_slot_exchange(instrument_id, exchange);
         let attached = attach(instrument_id, false);
         if delayed_known && self.req_to_instrument.lock().unwrap().contains_key(&req_id) {
@@ -3699,11 +3714,8 @@ impl ClientCore {
         // A delayed record that is let go loses its "delayed available"
         // mark, as the reference's cancel of a delayed record does (code
         // read of the reference): the next request asks for live data again.
-        if delayed {
-            let con_ids: Vec<i64> = self.con_id_to_instrument.lock().unwrap().iter()
-                .filter(|(_, iid)| **iid == instrument).map(|(c, _)| *c).collect();
-            let mut known = self.md_delayed_known.lock().unwrap();
-            for c in con_ids { known.remove(&c); }
+        if delayed && let Some(key) = self.md_permission_key(instrument) {
+            self.md_delayed_known.lock().unwrap().remove(&key);
         }
         // The slot stays while tick-by-tick data uses it.
         if !self.tbt_reqs.lock().unwrap().values().any(|(i, ..)| *i == instrument) {
@@ -3851,6 +3863,7 @@ impl ClientCore {
         }
         for (from, into, at) in shared.market.drain_md_merges() {
             self.md_slot_con_ids.lock().unwrap().remove(&from);
+            self.slot_exchanges.lock().unwrap().remove(&from);
             self.md_lookup_pending.lock().unwrap().remove(&from);
             self.md_cancelled_in_lookup.lock().unwrap().remove(&from);
             // None left: they were cancelled, which freed the slot.
@@ -3912,9 +3925,9 @@ impl ClientCore {
             // 10089, marketDataType 3, then 354 with the farm's text; the
             // contract is known as delayed for the next requests (ibx#674).
             if let crate::bridge::MdReject::DelayedFallback { instrument, farm_text, kept_params, .. } = &reject {
-                let con_ids: Vec<i64> = self.con_id_to_instrument.lock().unwrap().iter()
-                    .filter(|(_, iid)| **iid == *instrument).map(|(c, _)| *c).collect();
-                self.md_delayed_known.lock().unwrap().extend(con_ids);
+                if let Some(key) = self.md_permission_key(*instrument) {
+                    self.md_delayed_known.lock().unwrap().insert(key);
+                }
                 for req_id in self.md_requests_of(*instrument) {
                     if let Some((min_tick, bbo_exchange, permissions)) = kept_params.clone()
                         && self.tick_req_params_sent.lock().unwrap().insert(req_id)
@@ -3930,13 +3943,11 @@ impl ClientCore {
                 continue;
             }
             // The record keeps "not subscribed, delayed available" (ibx#444).
-            if let crate::bridge::MdReject::NotSubscribed { instrument, delayed_available, .. } = &reject {
-                let con_ids: Vec<i64> = self.con_id_to_instrument.lock().unwrap().iter()
-                    .filter(|(_, iid)| **iid == *instrument).map(|(c, _)| *c).collect();
+            if let crate::bridge::MdReject::NotSubscribed { instrument, delayed_available, .. } = &reject
+                && let Some(key) = self.md_permission_key(*instrument)
+            {
                 let mut known = self.md_delayed_known.lock().unwrap();
-                for c in con_ids {
-                    if *delayed_available { known.insert(c); } else { known.remove(&c); }
-                }
+                if *delayed_available { known.insert(key); } else { known.remove(&key); }
             }
             let keeps_news = matches!(reject, crate::bridge::MdReject::NotSubscribed { .. });
             // The parameters the contract's record kept from an earlier
@@ -4152,6 +4163,7 @@ impl ClientCore {
     /// re-registers.
     pub fn forget_instrument(&self, instrument: InstrumentId) {
         self.md_slot_con_ids.lock().unwrap().remove(&instrument);
+        self.slot_exchanges.lock().unwrap().remove(&instrument);
         self.instrument_params.lock().unwrap().remove(&instrument);
         self.instrument_news.lock().unwrap().remove(&instrument);
         let mut sent = self.currency_sent.lock().unwrap();
@@ -9331,6 +9343,14 @@ impl ClientCore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn early_order_slots_are_local_to_the_connection() {
+        let core = ClientCore::new();
+        core.order_slots.lock().unwrap().insert((265598, "EARLY".into()), 10);
+        core.reset();
+        assert!(core.order_slots.lock().unwrap().is_empty());
+    }
 
     #[test]
     fn contract_identity_enriches_con_id_only_local_cache_without_overwriting_local_fields() {

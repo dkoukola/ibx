@@ -9798,6 +9798,29 @@ fn line_engine(rx: crossbeam_channel::Receiver<ControlCommand>) -> std::thread::
     })
 }
 
+#[test]
+fn early_market_does_not_inherit_smart_permission_or_active_stream() {
+    let (client, rx, shared) = test_client();
+    let engine = line_engine(rx);
+    let mut early = aapl_stk();
+    early.exchange = "EARLY".into();
+    client.req_mkt_data(1, &aapl_stk(), "", false, false).unwrap();
+    shared.market.push_md_reject(crate::bridge::MdReject::NotSubscribed {
+        instrument: 10, delayed_available: true, needs_api_subscription: false,
+        description: String::new(), kept_params: None, part: None, farm_text: String::new(),
+    });
+    client.process_msgs(&mut RecordingWrapper::default());
+    client.req_mkt_data(2, &early, "", false, false).unwrap();
+    client.req_market_data_type(3);
+    client.req_mkt_data(3, &aapl_stk(), "", false, false).unwrap();
+    assert_eq!(client.core.req_to_instrument.lock().unwrap().get(&2), Some(&11));
+    assert_eq!(client.core.req_to_instrument.lock().unwrap().get(&3), Some(&12));
+    assert!(!client.core.delayed_reqs.lock().unwrap().contains(&2));
+    assert!(client.core.delayed_reqs.lock().unwrap().contains(&3));
+    assert_eq!(engine.join().unwrap(), ["subscribe:265598:0", "unsubscribe:10",
+        "subscribe:265598:0", "subscribe:265598:1"]);
+}
+
 // ibx#444: after a 354 with delayed data
 // available, the contract's record keeps that state. A new request of a
 // client without delayed data gets 10168 at once, nothing sent; with

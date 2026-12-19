@@ -442,8 +442,12 @@ impl HotLoop {
         reply_tx: &Option<crate::types::RegistrationReply>,
     ) -> Option<InstrumentId> {
         let con_id_log = con_id.unwrap_or(0);
-        let existed = con_id.and_then(|id| self.context.market.instrument_by_con_id(id)).is_some();
+        // A weekend quote and a SMART order on the same stock have
+        // independent routing. Never let either overwrite the other's slot.
+        let early = exchange.eq_ignore_ascii_case("EARLY");
+        let existed = !early && con_id.and_then(|id| self.context.market.instrument_by_con_id(id)).is_some();
         let registered = match con_id {
+            Some(_) if early => self.context.market.try_register_unresolved(),
             Some(con_id) => self.context.market.try_register(con_id),
             None => self.context.market.try_register_unresolved(),
         };
@@ -460,6 +464,9 @@ impl HotLoop {
                 }
                 self.context.market.set_symbol(id, symbol);
                 self.context.market.set_routing(id, sec_type, exchange);
+                if early && let Some(con_id) = con_id {
+                    self.context.market.resolve_con_id(id, con_id);
+                }
                 Some(id)
             }
             None => {
@@ -914,9 +921,10 @@ impl HotLoop {
         // the reference 10.51, paper, 14/10/2026, RY on TSE after such a
         // refusal: a stream asked with 442 and 443 on BEST, delayed; a
         // snapshot asked in real time again, and refused again).
+        let key = (sub.con_id, sub.exchange.eq_ignore_ascii_case("EARLY"));
         let delayed_sub;
         let sub = if sub.mode_9887 == 0 && !sub.snapshot && self.farm.md_modes.delayed
-            && self.context.delayed_contracts.contains(&sub.con_id)
+            && self.context.delayed_contracts.contains(&key)
         {
             delayed_sub = farm::MdSubscribe { mode_9887: crate::types::MarketDataModes::entry_mode(false, true), ..sub.clone() };
             self.shared.market.push_md_reject(crate::bridge::MdReject::DelayedAtOnce { instrument: sub.instrument });
@@ -950,7 +958,7 @@ impl HotLoop {
         // are known now, before any acknowledgement; the client gives them
         // now to the requests the reference gives them to (ibx#535).
         if !news_contract && sub.mode_9887 == 0
-            && let Some((min_tick, bbo_exchange, permissions)) = self.farm.con_params.get(&sub.con_id).cloned()
+            && let Some((min_tick, bbo_exchange, permissions)) = self.farm.con_params.get(&key).cloned()
         {
             let option = matches!(sub.sec_type.to_ascii_uppercase().as_str(), "OPT" | "FOP" | "IOPT");
             self.shared.market.push_early_tick_req_params(crate::bridge::TickReqParams {
@@ -2039,7 +2047,7 @@ impl HotLoop {
         if self.context.md_resolved.is_empty() { return; }
         for sub in std::mem::take(&mut self.context.md_resolved) {
             let into = if sub.mode_9887 == 0 {
-                self.running_top_slot(sub.con_id, Some(sub.instrument), sub.snapshot)
+                self.running_top_slot(sub.con_id, Some(sub.instrument), sub.snapshot, &sub.exchange)
             } else {
                 None
             };
@@ -2082,9 +2090,11 @@ impl HotLoop {
     /// a new request can share (`joins_top`). A contract can have several
     /// slots: the one found by its conId (an order's, or the first request's)
     /// and the slots of requests made by symbol (ibx#533, ibx#534).
-    fn running_top_slot(&self, con_id: i64, except: Option<InstrumentId>, snapshot: bool) -> Option<InstrumentId> {
+    fn running_top_slot(&self, con_id: i64, except: Option<InstrumentId>, snapshot: bool, exchange: &str) -> Option<InstrumentId> {
+        let early = exchange.eq_ignore_ascii_case("EARLY");
         self.context.market.active_instruments()
-            .filter(|&(slot, c)| c == con_id && Some(slot) != except)
+            .filter(|&(slot, c)| c == con_id && Some(slot) != except
+                && (self.context.market.exchange(slot) == "EARLY") == early)
             .map(|(slot, _)| slot)
             .find(|&slot| self.joins_top(slot, snapshot))
     }
@@ -2129,8 +2139,11 @@ impl HotLoop {
     /// leaves the others' data running (ibx#291).
     /// The oldest slot told for `con_id` to a request whose turn comes now
     /// (ibx#561).
-    fn take_told_slot(&mut self, con_id: i64) -> Option<InstrumentId> {
-        let at = self.md_slots_told.iter().position(|(c, _)| *c == con_id)?;
+    fn take_told_slot(&mut self, con_id: i64, exchange: &str) -> Option<InstrumentId> {
+        let early = exchange.eq_ignore_ascii_case("EARLY");
+        let at = self.md_slots_told.iter().position(|(c, slot)| {
+            *c == con_id && (self.context.market.exchange(*slot) == "EARLY") == early
+        })?;
         Some(self.md_slots_told.remove(at).1)
     }
 
@@ -2621,8 +2634,9 @@ impl HotLoop {
                     // top of book of the contract, else the slot of its
                     // conId; a new slot for a contract with no conId.
                     let found = self.context.market.instrument_by_con_id(con_id);
-                    let joined = (!plain && con_id != 0 && mode_9887 == 0 && !found.is_some_and(|slot| self.joins_top(slot, snapshot)))
-                        .then(|| self.running_top_slot(con_id, found, snapshot)).flatten();
+                    let joined = (!plain && con_id != 0 && mode_9887 == 0
+                        && (exchange.eq_ignore_ascii_case("EARLY") || !found.is_some_and(|slot| self.joins_top(slot, snapshot))))
+                        .then(|| self.running_top_slot(con_id, found, snapshot, &exchange)).flatten();
                     let slot = match joined {
                         Some(slot) => {
                             reply_tx.send(Ok(slot)).ok().map(|()| slot)
@@ -2642,10 +2656,11 @@ impl HotLoop {
                     // symbol after an order on the contract): the request
                     // shares it there, nothing is sent (ibx#534).
                     // The slot told to the call when it was made (ibx#561).
-                    let told = if con_id != 0 { self.take_told_slot(con_id) } else { None };
+                    let told = if con_id != 0 { self.take_told_slot(con_id, &exchange) } else { None };
                     let found = self.context.market.instrument_by_con_id(con_id);
-                    if told.is_none() && con_id != 0 && mode_9887 == 0 && !found.is_some_and(|slot| self.joins_top(slot, snapshot))
-                        && let Some(slot) = self.running_top_slot(con_id, found, snapshot)
+                    if told.is_none() && con_id != 0 && mode_9887 == 0
+                        && (exchange.eq_ignore_ascii_case("EARLY") || !found.is_some_and(|slot| self.joins_top(slot, snapshot)))
+                        && let Some(slot) = self.running_top_slot(con_id, found, snapshot, &exchange)
                     {
                         log::info!("Market data for con_id {} joins the subscription of instrument {}", con_id, slot);
                         if let Some(tx) = &reply_tx {
@@ -2695,7 +2710,7 @@ impl HotLoop {
                     }
                 }
                 ControlCommand::SubscribeSnapshot { con_id, symbol, exchange, sec_type, reply_tx } => {
-                    let slot = match self.take_told_slot(con_id) {
+                    let slot = match self.take_told_slot(con_id, &exchange) {
                         Some(slot) => {
                             if let Some(tx) = &reply_tx {
                                 let _ = tx.send(Ok(slot));
@@ -2754,7 +2769,7 @@ impl HotLoop {
                     // The slot told to the call (ibx#565): those of
                     // requests with no conId are kept under 0, oldest
                     // first, the order of the requests.
-                    let slot = match self.take_told_slot(0) {
+                    let slot = match self.take_told_slot(0, &exchange) {
                         Some(slot) => {
                             if let Some(tx) = &reply_tx {
                                 let _ = tx.send(Ok(slot));
@@ -5824,6 +5839,59 @@ mod tests {
         assert!(!engine.running);
     }
 
+    #[test]
+    fn early_subscription_stays_live_after_smart_api_refusal() {
+        let shared = Arc::new(SharedState::new());
+        let mut engine = HotLoop::new(shared.clone(), None, None);
+        let (client, mut server) = socket_pair();
+        engine.farm_conn = Some(Connection::new_mem(client));
+        engine.farm.md_modes.apply(3);
+        let smart = engine.context.market.register(265598);
+        let early = engine.context.market.try_register_order(265598, "EARLY").unwrap();
+        let subscribe = |instrument, exchange: &str| farm::MdSubscribe {
+            con_id: 265598, symbol: "AAPL".into(), sec_type: "STK".into(), exchange: exchange.into(),
+            last_trade_date: String::new(), strike: 0.0, right: String::new(), multiplier: String::new(),
+            instrument, mode_9887: 0, snapshot: false,
+        };
+        engine.route_md_subscribe(&subscribe(smart, "SMART"));
+        farm_messages_sent(&mut server);
+        let ids: Vec<_> = engine.farm.md_req_to_instrument.iter().map(|(r, _)| r.to_string()).collect();
+        let reject = crate::protocol::fix::fix_build(&[(35, "3"), (45, "0"), (58, "Error"),
+            (262, &ids.join(";")), (9887, "1;1"), (6763, "133;133")], 1);
+        engine.farm.process_farm_message(&reject, &mut engine.farm_conn, &mut engine.context,
+            &shared, &None, &mut engine.hb);
+        assert!(matches!(shared.market.drain_md_rejects().as_slice(),
+            [crate::bridge::MdReject::DelayedFallback { .. }]));
+        assert!(engine.context.delayed_contracts.contains(&(265598, false)));
+        engine.route_md_subscribe(&subscribe(early, "EARLY"));
+        let sent = farm_messages_sent(&mut server);
+        assert!(sent.iter().any(|s| s.contains("EARLY")), "{sent:?}");
+        assert!(sent.iter().all(|s| !s.contains("9887=")), "{sent:?}");
+        assert!(shared.market.drain_md_rejects().is_empty());
+    }
+
+    #[test]
+    fn early_and_smart_requests_keep_distinct_slots_even_when_paced() {
+        let shared = Arc::new(SharedState::new());
+        let (mut engine, _server, tx) = scanner_engine(&shared);
+        let mut ask = |venue: &str| {
+            let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+            tx.send(ControlCommand::MarketDataSlot {
+                con_id: 265598, symbol: "AAPL".into(), sec_type: "STK".into(), exchange: venue.into(),
+                mode_9887: 0, snapshot: false, plain: false, reply_tx: reply_tx.into(),
+            }).unwrap();
+            engine.poll_once();
+            reply_rx.try_recv().unwrap().unwrap()
+        };
+        let early = ask("EARLY");
+        let smart = ask("SMART");
+        assert_ne!(early, smart);
+        assert_eq!(engine.context.market.instrument_by_con_id(265598), Some(smart));
+        assert_eq!(engine.take_told_slot(265598, "SMART"), Some(smart));
+        assert_eq!(engine.take_told_slot(265598, "EARLY"), Some(early));
+        assert_eq!(engine.context.market.exchange(early), "EARLY");
+    }
+
     // ibx#561: the slot told to a market data request is kept for it until
     // its subscribe comes, also when the slot would be given back.
     #[test]
@@ -5874,9 +5942,9 @@ mod tests {
         let (a, b) = (first_reply.try_recv().unwrap().unwrap(), second_reply.try_recv().unwrap().unwrap());
         assert_ne!(a, b);
         assert_eq!(engine.md_slots_told, [(0, a), (0, b)]);
-        assert_eq!(engine.take_told_slot(0), Some(a));
-        assert_eq!(engine.take_told_slot(0), Some(b));
-        assert_eq!(engine.take_told_slot(0), None);
+        assert_eq!(engine.take_told_slot(0, "SMART"), Some(a));
+        assert_eq!(engine.take_told_slot(0, "SMART"), Some(b));
+        assert_eq!(engine.take_told_slot(0, "SMART"), None);
 
         let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
         tx.send(ControlCommand::MarketDataSlot {
@@ -5885,7 +5953,7 @@ mod tests {
         }).unwrap();
         engine.poll_once();
         assert_eq!(reply_rx.try_recv().unwrap(), Ok(slot), "the slot of the conId");
-        assert_eq!(engine.take_told_slot(265598), Some(slot));
+        assert_eq!(engine.take_told_slot(265598, "SMART"), Some(slot));
     }
 
     // ibx#561: an error the client writes itself and a request it answers

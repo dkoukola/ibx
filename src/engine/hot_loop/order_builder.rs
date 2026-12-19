@@ -149,7 +149,7 @@ fn prepare_guarded_contract(
         .ok_or("exact-contract guarded send requires a new order")?;
     let id = context
         .market
-        .try_register(contract.con_id)
+        .try_register_order(contract.con_id, &contract.exchange)
         .ok_or("instrument table full during guarded contract preparation")?;
     shared.market.set_instrument_count(context.market.count());
     context.market.set_symbol(id, contract.symbol.clone());

@@ -383,6 +383,27 @@ impl MarketState {
         Some(id)
     }
 
+    /// EARLY shares the SMART conId, not its order routing or its book.
+    pub(crate) fn try_register_order(&mut self, con_id: i64, exchange: &str) -> Option<InstrumentId> {
+        if !exchange.eq_ignore_ascii_case("EARLY") {
+            return self.try_register(con_id);
+        }
+        if let Some((id, _)) = self.active_instruments()
+            .find(|&(id, c)| c == con_id && self.exchange(id) == "EARLY")
+        {
+            return Some(id);
+        }
+        let id = self.try_register_unresolved()?;
+        self.set_routing(id, "", exchange);
+        self.resolve_con_id(id, con_id);
+        Some(id)
+    }
+
+    /// The reference's conId caches are separate for the weekend book.
+    pub(crate) fn book_key(&self, id: InstrumentId) -> Option<(i64, bool)> {
+        self.con_id(id).map(|c| (c, self.exchange(id) == "EARLY"))
+    }
+
     /// A slot for a contract given without a conId (ibx#278): never shared
     /// and not found by conId until `resolve_con_id`; conId 0 until then.
     /// None when the table is full.
@@ -410,7 +431,10 @@ impl MarketState {
             return;
         }
         self.instrument_to_con_id[instrument as usize] = con_id;
-        self.con_id_to_instrument.entry(con_id).or_insert(instrument);
+        // The conId's default slot is also used to route SMART orders.
+        if self.exchange(instrument) != "EARLY" {
+            self.con_id_to_instrument.entry(con_id).or_insert(instrument);
+        }
     }
 
     /// Register a broker contract, returns the assigned InstrumentId.
@@ -442,9 +466,10 @@ impl MarketState {
             self.con_id_to_instrument.remove(&con_id);
         }
         self.instrument_to_con_id[instrument as usize] = FREE_SLOT;
-        // Its quote tags are remembered: the farm's data that comes after
-        // the cancel still goes to the kept bid and ask (ibx#694).
-        if con_id > 0 {
+        // The kept-book table and its post-cancel tags are keyed by
+        // conId. Do not mix the independent EARLY book into that record.
+        let keep = self.exchange(instrument) != "EARLY";
+        if keep && con_id > 0 {
             let lot = if self.lot_sizes { self.round_lots[instrument as usize].max(1) } else { 1 };
             for (key, r) in self.server_tags.iter().filter(|(_, r)| r.instrument == instrument) {
                 self.ended_tags[self.ended_next] = EndedTag {
@@ -454,11 +479,13 @@ impl MarketState {
             }
         }
         // Its last bid and ask stay for the next request (ibx#508).
-        let q = self.quotes[instrument as usize];
-        self.keep_quote(KeptQuote {
-            last_exch: q.last_exch_mask,
-            ..KeptQuote::new(con_id, q.bid, q.bid_size, q.ask, q.ask_size, self.marks[instrument as usize].auto_word())
-        });
+        if keep {
+            let q = self.quotes[instrument as usize];
+            self.keep_quote(KeptQuote {
+                last_exch: q.last_exch_mask,
+                ..KeptQuote::new(con_id, q.bid, q.bid_size, q.ask, q.ask_size, self.marks[instrument as usize].auto_word())
+            });
+        }
         self.quotes[instrument as usize] = Quote::default();
         self.marks[instrument as usize] = QuoteMarks::default();
         self.symbols[instrument as usize] = None;
@@ -472,10 +499,9 @@ impl MarketState {
         self.size_min_tick_scaled[instrument as usize] = QTY_SCALE;
         self.round_lots[instrument as usize] = 1;
         self.server_tags.retain(|_, r| r.instrument != instrument);
-        // The trade stream tags belong to the contract: they go with its
-        // last slot (#292).
+        // A trade tag may follow another slot (#292), but only on the same book.
         let other = (con_id != 0)
-            .then(|| (0..self.active_count).find(|i| self.instrument_to_con_id[*i as usize] == con_id))
+            .then(|| (0..self.active_count).find(|&i| self.book_key(i) == Some((con_id, !keep))))
             .flatten();
         match other {
             Some(other) => self.trade_tags.values_mut().filter(|r| r.instrument == instrument).for_each(|r| r.instrument = other),
@@ -929,6 +955,34 @@ impl MarketState {
 mod tests {
     use super::*;
     use crate::types::PRICE_SCALE;
+
+    #[test]
+    fn early_orders_and_trade_tags_never_override_smart() {
+        for first in ["EARLY", "SMART"] {
+            let mut m = MarketState::new();
+            let start = m.try_register_order(265598, first).unwrap();
+            let early = m.try_register_order(265598, "EARLY").unwrap();
+            let smart = m.try_register_order(265598, "SMART").unwrap();
+            assert_eq!(start, if first == "EARLY" { early } else { smart });
+            assert_ne!(smart, early);
+            assert_eq!(m.instrument_by_con_id(265598), Some(smart));
+            assert_eq!(m.exchange(early), "EARLY");
+            m.register_trade_tag(0, 1098, start, 0.01);
+            m.unregister(start);
+            assert_eq!(m.instrument_by_server_tag(1098), None);
+        }
+    }
+
+    #[test]
+    fn early_top_is_not_replayed_as_smart() {
+        let mut m = MarketState::new();
+        let id = m.try_register_unresolved().unwrap();
+        m.set_routing(id, "STK", "EARLY");
+        m.resolve_con_id(id, 265598);
+        m.quotes[id as usize].bid = 340 * PRICE_SCALE;
+        assert_eq!(m.unregister(id), Some(265598));
+        assert!(m.take_kept(265598).is_none());
+    }
 
     // ibx#508: a freed slot keeps its contract's bid and ask for the next
     // request, by conId; the table is fixed and overwrites the oldest.
