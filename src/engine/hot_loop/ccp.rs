@@ -2363,9 +2363,15 @@ impl CcpState {
             incoming_revision, super::report::report_time(parsed),
             info.report_revision, info.report_time.as_deref(), cancelled));
         let is_status_report = parsed.get(&20).is_some_and(|value| *value == "3");
-        let cancelled_snapshot = cancelled || (is_status_report && parsed.get(&39).is_some_and(|status| *status == "8"));
-        let empty_status_order = is_status_report && parsed.get(&39).is_some_and(|status| *status == "8")
-            && parsed.get(&38).and_then(|quantity| parse_qty(quantity)).is_some_and(|quantity| quantity == 0);
+        let rejected_status = is_status_report && parsed.get(&39).copied() == Some("8");
+        let rejected_qty = rejected_status.then(|| parsed.get(&38).and_then(|s| parse_qty(s))).flatten();
+        // STANDARD history can report the actual rejected order after a
+        // sparse live refusal. Project the full image just as on reconnect,
+        // not as a NoSuchOrder placeholder with the old unknown parent.
+        let rejected_history = collect_history && parsed.get(&150).copied() == Some("8")
+            && rejected_qty.is_some_and(|qty| qty > 0);
+        let cancelled_snapshot = cancelled || (rejected_status && !rejected_history);
+        let empty_status_order = rejected_qty == Some(0);
         // The status-only NoSuchOrder response reports placeholder zeros.
         // Resolve its effective totals once for both status and rich delivery.
         let retained_totals = empty_status_order.then(|| previous.as_ref().map_or_else(
@@ -2769,7 +2775,7 @@ impl CcpState {
             // as cancelled, with no reject error. It answers the status
             // request sent after a refused cancel of an order the server no
             // longer has (ib-agent#192 C2b, ibx#252).
-            "8" if is_status_report => crate::types::OrderStatus::Cancelled,
+            "8" if is_status_report && !rejected_history => crate::types::OrderStatus::Cancelled,
             "8" => crate::types::OrderStatus::Rejected,
             _ => {
                 log::warn!("Unknown order status 39={} for order {}", ord_status, clord_id);
@@ -2823,7 +2829,7 @@ impl CcpState {
         // The permId of the order given once more after a reject the
         // reference reads as a missing permission (below).
         let mut perm_again: Option<i64> = None;
-        if status == crate::types::OrderStatus::Rejected && status_changed {
+        if status == crate::types::OrderStatus::Rejected && status_changed && !is_status_report {
             let reason = parsed.get(&58).copied().unwrap_or("");
             notice_out = Some((201, format!("Order rejected - reason:{}", reason)));
             // A reject of reason 901 for an order whose class the account

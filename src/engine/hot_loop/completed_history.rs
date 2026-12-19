@@ -2171,6 +2171,53 @@ mod tests {
     }
 
     #[test]
+    fn a_full_rejection_after_a_sparse_live_refusal_identifies_the_root() {
+        let (mut ccp, mut context, shared) = live_context();
+        let mut full = working_row(0, "20260102-12:30:00");
+        full.remove(&6107);
+        full.insert(150, "8".into());
+        full.insert(39, "8".into());
+        full.insert(58, "specified destination exchange is not allowed".into());
+        full.insert(44, "0".into());
+        full.insert(151, "0".into());
+        full.insert(8534, "1".into());
+        let mut sparse = full.clone();
+        sparse.remove(&8534);
+        sparse.insert(20, "0".into());
+        deliver(&mut ccp, &mut context, &shared, &sparse);
+        assert!(!shared.orders.get_order_info(42).unwrap().parent_id_known);
+        ccp.completed_history = active();
+        deliver(&mut ccp, &mut context, &shared, &full);
+        let rows = finish_query(&mut ccp, &mut context, &shared);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].parent_id_known);
+        assert!(rows[0].order.include_overnight);
+        assert_eq!(rows[0].order_state.completed_status, "specified destination exchange is not allowed");
+        assert_eq!(shared.orders.drain_order_notices().iter().filter(|n| n.1 == 201).count(), 1);
+        assert_eq!(rows[0].order.parent_id, 0);
+        assert_eq!(rows[0].order_state.status, "Inactive");
+        assert_eq!(rows[0].order.filled_quantity, 0.0);
+        assert!(shared.orders.drain_fills().is_empty());
+    }
+
+    #[test]
+    fn a_placeholder_after_a_sparse_live_refusal_does_not_identify_the_root() {
+        let (mut ccp, mut context, shared) = live_context();
+        let mut row = working_row(0, "20260102-12:30:00");
+        row.remove(&6107);
+        row.insert(20, "0".into());
+        row.insert(150, "8".into());
+        row.insert(39, "8".into());
+        deliver(&mut ccp, &mut context, &shared, &row);
+        row.insert(20, "3".into());
+        row.insert(38, "0".into());
+        row.insert(58, "No such order".into());
+        ccp.completed_history = active();
+        deliver(&mut ccp, &mut context, &shared, &row);
+        assert!(!shared.orders.get_order_info(42).unwrap().parent_id_known);
+    }
+
+    #[test]
     fn concurrent_history_preserves_ack_then_full_status_before_or_during_query() {
         for query_before_ack in [true, false] {
             let (mut ccp, mut context, shared) = live_context();
