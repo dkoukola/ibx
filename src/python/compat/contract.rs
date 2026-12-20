@@ -4331,6 +4331,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::types::PRICE_SCALE_F;
 
     // The classes' defaults hold Python objects (None, a new list): the
     // tests need an interpreter.
@@ -4416,6 +4417,21 @@ mod tests {
         let mut o2 = Order::default();
         o2.hidden = true;
         assert!(o2.has_extended_attrs());
+    }
+
+    #[test]
+    fn early_day_is_independent_of_legacy_overnight() {
+        python();
+        Python::attach(|py| {
+            let mut order = Order::default();
+            order.set_include_early_alias(true);
+            assert!(order.has_extended_attrs());
+            let attrs = order.attrs();
+            assert!(attrs.include_early && !attrs.include_overnight);
+            let reported = Order::from_api(py, &order.to_api()).unwrap();
+            assert!(reported.get_include_early_alias());
+            assert!(!reported.get_include_overnight_alias());
+        });
     }
 
     #[test]
