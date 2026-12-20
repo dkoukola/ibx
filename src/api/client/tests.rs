@@ -35,6 +35,8 @@ fn connect_caches_reconnect_credentials() {
         ns_secure_refused: false,
         use_ssl: true,
         ssl_farms: String::new(),
+        second_factor: Default::default(),
+        restart_token: None,
     });
     assert!(!hot_loop.has_reconnect_host(), "gateway leaves the host empty");
 
@@ -47,6 +49,7 @@ fn connect_caches_reconnect_credentials() {
         client_id: 0,
         copied_waits: false,
         code_provider: None,
+        restart_token_file: None,
     };
     cache_reconnect_credentials(&mut hot_loop, &config);
     assert!(hot_loop.has_reconnect_host());
@@ -67,6 +70,7 @@ fn code_provider_of_the_config_reaches_the_login() {
         client_id: 0,
         copied_waits: false,
         code_provider: Some(provider),
+        restart_token_file: None,
     };
     let gw = gateway_config(&config);
     let given = gw.code_provider.expect("provider forwarded");
@@ -1792,7 +1796,7 @@ fn place_order_unreadable_good_after_time_is_refused() {
     client.place_order(10, &spy(), &order("09:30:00 US/Eastern")).unwrap();
     match rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap() {
         ControlCommand::Order(OrderRequest::SubmitLimitEx { attrs, .. }) => {
-            let today = jiff::Timestamp::now().to_zoned(jiff::tz::TimeZone::get("America/New_York").unwrap()).date();
+            let today = jiff::Timestamp::now().to_zoned(crate::config::time_zone("America/New_York").unwrap()).date();
             let want = today.at(9, 30, 0, 0).in_tz("America/New_York").unwrap().timestamp().as_second();
             assert_eq!(attrs.good_after, want);
         }
@@ -6106,7 +6110,7 @@ fn execution_revision_dispatch_uses_each_queued_contract() {
     let (client, _rx, shared) = test_client();
     for (exec_id, con_id) in [("changed.01", 1), ("changed.02", 2)] {
         shared.orders.push_fill_with_exec(aapl_fill(7), crate::bridge::FillExec {
-            exec_id: exec_id.into(), correction: con_id == 2,
+            exec_id: exec_id.into(), correction: con_id == 2, exchange: "ARCA".into(),
             contract: Some(Box::new(Contract { con_id, ..Default::default() })),
             ..Default::default()
         });
@@ -6117,6 +6121,7 @@ fn execution_revision_dispatch_uses_each_queued_contract() {
     let rows = client.core.matching_executions(&Default::default());
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].contract.con_id, 2);
+    assert_eq!(rows[0].contract.exchange, "ARCA");
 }
 
 // ibx#265: as the reference, every execution first, then the commission
@@ -8064,6 +8069,9 @@ fn set_exchange_map(shared: &SharedState, instrument: u32, map: Vec<crate::types
 #[test]
 fn regulatory_snapshot_delivers_one_batch_then_the_end() {
     let (client, rx, shared) = test_client();
+    // The 10.40 form: on 10.51 the wait does not end on the real-time
+    // fields (ibx#645, `on_10_51_the_real_time_fields_do_not_end_the_wait`).
+    shared.reference.set_form_10_40(true);
     let engine = snapshot_engine(rx);
     // The last trade's exchange is one exchange by its bit number (ibx#604).
     set_exchange_map(&shared, 5, vec![
@@ -9219,6 +9227,17 @@ fn req_current_time_in_millis_adds_the_logon_clock_offset() {
     assert!((w.0[0] - local - 60_000).abs() <= 1_000, "{} vs local {}", w.0[0], local);
 }
 
+// ibx#235: exerciseOptions counts as a request and sends nothing, as in
+// the Python client.
+#[test]
+fn exercise_options_sends_nothing() {
+    let (client, rx, shared) = test_client();
+    let option = Contract { con_id: 1, symbol: "SPY".into(), sec_type: "OPT".into(), exchange: "SMART".into(), currency: "USD".into(), ..Default::default() };
+    client.exercise_options(5003, &option, 1, 1, "", 1);
+    assert!(rx.try_recv().is_err(), "nothing goes to the engine");
+    assert!(shared.orders.drain_order_errors().is_empty());
+}
+
 // ibx#516: the requests a session of the reference does not have give the
 // answers of the reference run of 10/10/2026, and send nothing.
 #[test]
@@ -9387,7 +9406,9 @@ fn a_paced_market_data_request_does_not_wait_for_its_subscribe() {
     let slot = core.register_mkt_data(&shared, &tx, 1, 265598, "AAPL", "SMART", "STK", "USD", &Default::default(), false, "mdoff", 0)
         .unwrap();
     assert_eq!(slot, Some(7));
-    assert!(started.elapsed() < std::time::Duration::from_millis(200), "{:?}", started.elapsed());
+    // Well under the wait for a reply; 200 ms was missed once on a busy
+    // machine (0.29 s, 13/11/2026), the test's own thread starting late.
+    assert!(started.elapsed() < std::time::Duration::from_millis(1000), "{:?}", started.elapsed());
     drop(tx);
     assert_eq!(engine.join().unwrap(), ["slot 265598", "subscribe 265598 reply false"]);
 }

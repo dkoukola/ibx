@@ -439,11 +439,30 @@ fn completed_row(parsed: &fix::FieldMap<'_>, account_id: &str, form_10_40: bool)
         // The quantity not filled: 0 for a filled order (the reference's
         // answer of 07/10/2026: two filled orders of 1 share show 0, the
         // cancelled ones their quantity).
-        total_quantity: (num(38).unwrap_or(0.0) - num(14).unwrap_or(0.0)).max(0.0),
+        // An order given as a cash amount shows the amount and no quantity
+        // (the reference 10.51, paper, 13/11/2026: two refused fund orders
+        // of 100 USD).
+        total_quantity: if parsed.contains_key(&152) { 0.0 } else { (num(38).unwrap_or(0.0) - num(14).unwrap_or(0.0)).max(0.0) },
+        cash_qty: num(152).unwrap_or(f64::MAX),
         order_type,
         lmt_price: num(44).unwrap_or(0.0),
         aux_price: num(99).unwrap_or(0.0),
         tif: decode_tif(super::report_tif(parsed)).to_string(),
+        // The two flags of the opening, the kind of its OCA group and the
+        // date a GTC order is cancelled at, in the machine's zone (the
+        // reference 10.51, paper, 13/11/2026, 63 orders of the day).
+        allow_pre_open: flag(6524),
+        ignore_open_auction: flag(6562),
+        oca_type: match get(6209).as_str() {
+            "CancelOnFillWBlock" => 1,
+            "ReduceOnFillWBlock" => 2,
+            "ReduceOnFillNonBlock" => 3,
+            "ReduceOnFillWBlockFromTotal" => 4,
+            _ => 0,
+        },
+        auto_cancel_date: parsed.get(&6596)
+            .and_then(|raw| crate::client_core::auto_cancel_date_view(raw, &crate::gateway::machine_tz()))
+            .unwrap_or_default(),
         account: { let a = get(1); if a.is_empty() { account_id.to_string() } else { a } },
         perm_id: perm_id_of(parsed),
         filled_quantity: num(14).unwrap_or(0.0),
@@ -485,8 +504,16 @@ fn completed_row(parsed: &fix::FieldMap<'_>, account_id: &str, form_10_40: bool)
         _ => "Cancelled",
     };
     let completed_status = match get(39).as_str() {
-        "2" => "Filled".to_string(),
-        "8" => format!("Rejected by System:\n{}", reworded_reject(&get(58))),
+        // With the size filled (the reference 10.51: "Filled Size: 1" and
+        // "Filled Size: 300" in the recordings of 07/10 to 19/10/2026,
+        // "Filled Size: 6" on paper on 13/11/2026).
+        "2" => format!("Filled Size: {}", num(14).unwrap_or(0.0)),
+        // With the server's text, or its reason code when it gives no
+        // text (the reference 10.51, paper, 13/11/2026: "-1").
+        "8" => format!("Rejected by System:\n{}", match get(58) {
+            text if !text.is_empty() => reworded_reject(&text),
+            _ => get(103),
+        }),
         // Cancelled with a restatement reason (a bracket's children when
         // the parent ends): by the system (five orders on 15/10/2026).
         _ if parsed.contains_key(&378) => "Cancelled by System:\n".to_string(),
@@ -529,6 +556,35 @@ account's margin requirements if this order executes. In order to obtain the des
 Loan Value [{loan}] must exceed the new total Initial Margin of  [{margin}].");
     }
     text.to_string()
+}
+
+/// The reason of a server refusal as the reference gives it in error 201:
+/// the server's text, but for the refusal of a product that has no key
+/// information document, which the reference shows with line break marks
+/// of its own where the server's text has a space (10.51, paper, regular
+/// hours 13/11/2026: a combo order of two US funds; seven marks, the first
+/// in place of the space, the last before the final " .").
+pub(crate) fn shown_reject_reason(text: &str) -> std::borrow::Cow<'_, str> {
+    const START: &str = "No Trading Permission, Customer Ineligible; Ineligibility reasons: We're sorry but you cannot \
+trade this product based upon your classification as a \"Retail\" client under MiFID regulations.";
+    if !text.starts_with(START) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = text.to_string();
+    for (from, to) in [
+        ("Ineligibility reasons: We're", "Ineligibility reasons:<br>We're"),
+        ("under MiFID regulations", "under MiFID <br>regulations"),
+        ("it also introduces", "it also <br>introduces"),
+        ("it does not have a Key", "it does not<br> have a Key"),
+        ("To learn more about", "To learn <br>more about"),
+        ("are exempt from this", "are exempt <br>from this"),
+    ] {
+        out = out.replacen(from, to, 1);
+    }
+    if let Some(body) = out.strip_suffix(" .") {
+        out = format!("{body}<br> .");
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 fn perm_id_of(parsed: &fix::FieldMap<'_>) -> i64 {
@@ -742,6 +798,10 @@ pub(crate) struct CcpState {
     /// Contract details answers waiting for the company lookup of their
     /// underlying and, when asked, its preferred definition (ibx#733).
     pub(crate) held_details: Vec<HeldDetails>,
+    /// Contract details asked on a venue the server answered with the
+    /// smart-routed record: the request, the venue, and the contracts
+    /// whose definition on that venue is still to ask.
+    pub(crate) venue_lookups: Vec<(ReqId, String, std::collections::VecDeque<i64>)>,
     /// Matching-symbols requests sent and not answered: (own request id
     /// sent, API reqId). No deadline, as in the reference; cleared without
     /// an answer when the auth link drops (ibx#369).
@@ -769,6 +829,9 @@ pub(crate) struct CcpState {
     /// A logon update or a relogin changed the data permission stamp: the
     /// hot loop runs the reference's permission change (ibx#421).
     pub(crate) permissions_changed: bool,
+    /// The server answered the announce of the restart token with an error
+    /// text: the session forgets the token (ibx#762).
+    pub(crate) restart_token_refused: bool,
     /// The SSL farm list (8449) of the last logon update, for the hot
     /// loop (ibx#276); None when no update came since it was taken.
     pub(crate) ssl_farms_update: Option<String>,
@@ -1028,10 +1091,15 @@ pub(crate) struct CompletedOrders {
     /// `deadline`.
     ended: bool,
     defs: HashSet<i64>,
-    /// Definitions to ask at the next sweep, which has the connection.
-    to_ask: Vec<i64>,
-    /// The request ids of those lookups, until their answer.
-    lookups: HashSet<ReqId>,
+    /// Definitions to ask at the next sweep, which has the connection:
+    /// the contract and the exchange of its order.
+    to_ask: Vec<(i64, String)>,
+    /// The request ids of those lookups and their contract, until their
+    /// answer.
+    lookups: HashMap<ReqId, i64>,
+    /// The trading hours asked for those contracts, by schedule key: the
+    /// answer waits for them too, their zone is the one of the times.
+    hours: HashSet<String>,
     deadline: Option<Instant>,
     /// The apiOnly flags of the requests waiting for the answer.
     waiting: Vec<bool>,
@@ -1348,6 +1416,7 @@ impl CcpState {
             preferred_after_company: HashSet::new(),
             pending_preferred: Vec::new(),
             held_details: Vec::new(),
+            venue_lookups: Vec::new(),
             pending_matching_symbols: Vec::new(),
             next_matching_symbols_id: 1,
             matching_waiting: None,
@@ -1357,6 +1426,7 @@ impl CcpState {
             data_permissions: None,
             deny_api: false,
             permissions_changed: false,
+            restart_token_refused: false,
             ssl_farms_update: None,
             ccp_sign_key: Vec::new(),
             ccp_sign_iv: std::sync::Mutex::new(Vec::new()),
@@ -1911,6 +1981,7 @@ impl CcpState {
                         // ibx#729); not the logon's list.
                         "194" if parsed.get(&8166).is_some_and(|k| *k == "G") => {
                             super::order_builder::preset_reply(context, &parsed);
+                            super::order_builder::preset_limit_reply(context, &parsed, msg);
                         }
                         // The logon's list of the order presets the account
                         // has stored (ibx#729).
@@ -1938,6 +2009,18 @@ impl CcpState {
                             self.handle_schedule_reply(msg, shared, event_tx);
                             let waits = &self.order_zone_waits;
                             super::order_builder::zones_known(context, |con_id| waits.iter().any(|(_, c)| *c == con_id));
+                        }
+                        "115" => {
+                            // The answer to the announce of the restart token:
+                            // an error text when the server did not take it
+                            // (ibx#762).
+                            match parsed.get(&58).copied().filter(|t| !t.is_empty()) {
+                                Some(text) => {
+                                    log::warn!("Restart token refused by the server: {}", text);
+                                    self.restart_token_refused = true;
+                                }
+                                None => log::info!("Restart token taken by the server"),
+                            }
                         }
                         _ => {}
                     }
@@ -2101,8 +2184,8 @@ impl CcpState {
         let reject = tag(150) == Some("8") || tag(39) == Some("8");
         if reject && tag(20) != Some("3") {
             context.what_ifs.remove(clord);
-            let reason = parsed.get(&58).copied().unwrap_or("");
-            shared.orders.reject_what_if(order_id, reason);
+            let reason = shown_reject_reason(parsed.get(&58).copied().unwrap_or(""));
+            shared.orders.reject_what_if(order_id, &reason);
             return;
         }
         const MARGIN_TAGS: [u32; 6] = [6826, 6827, 6828, 6092, 6093, 6094];
@@ -2234,7 +2317,12 @@ impl CcpState {
                 // asked before the end of the answer).
                 let con_id = row.0.con_id;
                 if con_id != 0 && shared.reference.get_contract(con_id).is_none() && self.completed.defs.insert(con_id) {
-                    self.completed.to_ask.push(con_id);
+                    // On the exchange of its order (the reference 10.51,
+                    // the session start recorded on 19/10/2026: a currency
+                    // pair asked on its own exchange): a fund is not found
+                    // on the smart route.
+                    let exchange = parsed.get(&6004).or_else(|| parsed.get(&6210)).copied().filter(|e| !e.is_empty()).unwrap_or("BEST");
+                    self.completed.to_ask.push((con_id, exchange.to_string()));
                 }
                 if let Some(rows) = self.completed.reading.as_mut() {
                     rows.push(row);
@@ -2291,6 +2379,11 @@ impl CcpState {
             base.parse::<OrderId>().ok()
         }).unwrap_or(0);
         let mut clord_id = context.key_of(server_id);
+        // A negative API order id, a scale order's profit taker: the next
+        // one of this session is numbered below it (ibx#751).
+        if let Some(id) = parsed.get(&6121).and_then(|s| s.strip_prefix('-')).and_then(|s| s.parse::<i64>().ok()) {
+            shared.orders.note_child_id(-id);
+        }
 
         // Native history collection is a side tap. Its untagged status rows
         // can also be live reports of an order placed before/during the query.
@@ -2487,8 +2580,19 @@ impl CcpState {
             Some("6" | "D") => Some(crate::types::OrderStatus::PendingCancel),
             _ => None,
         };
+        // Not from an execution of the day given again at the logon: it
+        // tells what traded, not that the order still works. An order
+        // partly filled then cancelled was shown working by every later
+        // session of the day, and each execution of the day made order
+        // callbacks at the connection, where the reference gives none
+        // (paper, regular hours 12/11/2026: a fresh process of the reference
+        // 10.51 after 30 fills gave no order at the connection). A working
+        // order comes with its status report.
+        // A 20=3 status image can carry the same 97=Y as a logon execution.
+        let replayed_execution = !is_status_report && parsed.get(&97).copied() == Some("Y");
         let replayed_status = replayed_status
-            .filter(|_| state_admitted && (key_collision || (context.order(clord_id).is_none() && context.finished_status(clord_id).is_none())));
+            .filter(|_| state_admitted && !replayed_execution
+                && (key_collision || (context.order(clord_id).is_none() && context.finished_status(clord_id).is_none())));
         if state_admitted && !context.recovered_keys.contains_key(&server_id)
             && (key_collision || replayed_status.is_some())
         {
@@ -2587,7 +2691,11 @@ impl CcpState {
         // its client, else client 0; its errors and notices only its client.
         // Captured 01/10/2026: client 193
         // got nothing of the cancel of 8 orders of client 0.
-        let delivered = context.delivered(clord_id);
+        // A filled order whose last print comes after its Filled report
+        // (ibx#765): that print is a fill of the order, given to the
+        // client the order's reports went to.
+        let awaited = if context.order(clord_id).is_none() { context.awaiting_print(clord_id) } else { None };
+        let delivered = awaited.map_or_else(|| context.delivered(clord_id), |(_, d)| d);
         let owned = context.owned(clord_id);
 
         // Record the ClOrdID exactly as the server reports it so subsequent
@@ -2728,8 +2836,16 @@ impl CcpState {
         // shows up on the same exec report as a non-empty ExDestination
         // (the exchange field) plus an exec ref other than "NONE"; before
         // routing both are absent/"NONE". Captured in ib-agent#162 (ibx#210).
-
+        // A status report of a partly filled order that no venue holds: a
+        // scale order between two of its levels shows PreSubmitted until the
+        // next level is working (ibx#751; the reference 10.51, paper,
+        // regular hours 12/11/2026: after each level's fill, then Submitted
+        // again with the next level).
+        let unrouted_partial = ord_status == "1" && is_status_report
+            && parsed.get(&198).copied() == Some("NONE")
+            && !parsed.get(&100).is_some_and(|s| !s.is_empty());
         let status = match ord_status {
+            "1" if unrouted_partial => crate::types::OrderStatus::PreSubmitted,
             "0" => working(),
             // Replaced: back to working, by the same routing rule. The
             // reference reports no status change across a replace
@@ -2764,6 +2880,11 @@ impl CcpState {
                 None => crate::types::OrderStatus::PendingReplace,
             },
             "6" => crate::types::OrderStatus::PendingCancel,
+            // A fill of an order no venue held yet leaves it PreSubmitted (a
+            // scale order whose first level trades at once, ibx#751; the
+            // reference 10.51, paper, regular hours 12/11/2026).
+            "1" if context.order(clord_id).is_some_and(|o| o.status == crate::types::OrderStatus::PreSubmitted) =>
+                crate::types::OrderStatus::PreSubmitted,
             "1" => crate::types::OrderStatus::PartiallyFilled,
             "2" => crate::types::OrderStatus::Filled,
             "4" | "C" => crate::types::OrderStatus::Cancelled,
@@ -2802,7 +2923,7 @@ impl CcpState {
             && status == crate::types::OrderStatus::PreSubmitted;
         let change = if !state_admitted {
             crate::engine::context::StatusChange::Stale
-        } else if queried || replace_pending {
+        } else if queried || replace_pending || unrouted_partial {
             context.apply_queried_status(clord_id, status)
         } else {
             context.apply_order_status(clord_id, status)
@@ -2830,7 +2951,7 @@ impl CcpState {
         // reference reads as a missing permission (below).
         let mut perm_again: Option<i64> = None;
         if status == crate::types::OrderStatus::Rejected && status_changed && !is_status_report {
-            let reason = parsed.get(&58).copied().unwrap_or("");
+            let reason = shown_reject_reason(parsed.get(&58).copied().unwrap_or(""));
             notice_out = Some((201, format!("Order rejected - reason:{}", reason)));
             // A reject of reason 901 for an order whose class the account
             // has no permission for, by the answer known by then: 460 in
@@ -2901,7 +3022,7 @@ impl CcpState {
         let mut had_fill = false;
         let mut untracked_out: Option<(api::Execution, crate::bridge::FillExec)> = None;
         if real_print {
-            let tracked = context.order(clord_id).copied();
+            let tracked = context.order(clord_id).copied().or(awaited.map(|(o, _)| o));
             // A duplicate execution is not booked again, but the report still
             // runs the order state below: status, order cache, and the end
             // of a terminal order (ibx#330). The id of an untracked fill is
@@ -2931,6 +3052,9 @@ impl CcpState {
                     let filled_delta = parsed.get(&14).and_then(|s| parse_qty(s))
                         .map_or(delta.filled, |cumulative| cumulative - order.filled_fixed);
                     context.update_order_filled_fixed(clord_id, filled_delta);
+                }
+                if awaited.is_some() {
+                    context.printed(clord_id, last_shares);
                 }
                 // Order totals ride on every fill report next to the print
                 // (ib-agent#192 C3): the callback's filled and average price
@@ -3024,12 +3148,22 @@ impl CcpState {
                     (None, 0) => context.cash_orders.get(&clord_id).copied().unwrap_or(0),
                     (None, q) => q,
                 };
+                // A scale order that starts again after its profit taker
+                // filled has more to fill than its quantity: what it filled
+                // plus what is left, kept for its cancel (ibx#751; the
+                // reference 10.51, paper, regular hours 12/11/2026: an
+                // order of 2 with 3 filled and 2 left, Cancelled with 2
+                // remaining).
+                let restarted = filled + leaves_qty;
+                if leaves_qty > 0 && restarted > ordered {
+                    context.scale_totals.insert(clord_id, restarted);
+                }
                 let remaining = match order.status {
                     // Not bounded at 0: a scale order sent with a quantity
                     // below 0 shows it (ibx#751; the reference 10.51,
                     // paper, 18/10/2026: Inactive with -1 remaining).
                     crate::types::OrderStatus::Cancelled | crate::types::OrderStatus::Rejected =>
-                        ordered - filled,
+                        context.scale_totals.remove(&clord_id).map_or(ordered, |total| total.max(ordered)) - filled,
                     _ => leaves_qty,
                 };
                 let update = crate::types::OrderUpdate {
@@ -3089,7 +3223,11 @@ impl CcpState {
             {
                 info.order.lmt_price = f64::MAX;
             }
-            info.order.outside_rth |= shared.orders.get_order_info(clord_id).is_some_and(|i| i.order.outside_rth);
+            // A restarted scale order's filled and remaining quantities can
+            // exceed the original order size (ibx#751).
+            info.order.total_quantity = info.order.total_quantity.max(
+                info.order.filled_quantity + leaves_qty as f64 / QTY_SCALE as f64);
+            info.order.outside_rth |= previous.as_ref().is_some_and(|i| i.order.outside_rth);
             // Sparse working/modify reports omit 8534 even for an overnight
             // order (10.51 i196: 2079 -> 2085 and 2102 -> 2108). Keep only
             // the same order's server-confirmed flag. A full status, explicit
@@ -3116,12 +3254,22 @@ impl CcpState {
             if let Some(date) = reported_date {
                 self.held_cancel_dates.insert(clord_id, date);
             }
-            if !parsed.contains_key(&8339) {
+            if replayed_execution && context.order(clord_id).is_none()
+                && crate::client_core::is_open_status(&info.order_state.status)
+            {
+                info.order_state.status.clear();
+            }
+            if let Some(symbol) = shared.reference.definition_local_symbol(resolved_con_id) {
+                info.contract.local_symbol = symbol;
+            }
+            if context.price_mgmt_written.contains(&clord_id) {
+                info.order.use_price_mgmt_algo = i32::from(context.price_mgmt_sent.contains(&clord_id));
+            } else if !parsed.contains_key(&8339) {
                 info.order.use_price_mgmt_algo = previous.as_ref().map_or(
                     i32::from(context.price_mgmt_sent.contains(&clord_id)), |old| old.order.use_price_mgmt_algo);
             }
-            if parsed.get(&6205).copied() == Some("1") {
-                context.compete_cleared.insert(clord_id);
+            if parsed.get(&6205).copied() == Some("1") && context.compete_cleared.insert(clord_id) {
+                shared.orders.note_held(clord_id);
             }
             if context.compete_cleared.contains(&clord_id) {
                 info.order.min_compete_size = i32::MAX;
@@ -3266,6 +3414,13 @@ impl CcpState {
                     filled_qty_fixed: order.filled_fixed,
                     timestamp_ns: context.now_ns(),
                 });
+                // Filled with less printed than the server counts: the
+                // last print follows this report (ibx#765, a scale order's
+                // last level on 23/11/2026).
+                if status == crate::types::OrderStatus::Filled {
+                    let cum_qty: Qty = parsed.get(&14).and_then(|s| parse_qty(s)).unwrap_or(0);
+                    context.keep_for_print(order, cum_qty - order.filled_fixed, delivered);
+                }
             }
             context.finish_order(clord_id, status);
             context.combos.finished(clord_id);
@@ -3846,6 +4001,7 @@ impl CcpState {
             if let Some(zone) = &zone { shared.reference.cache_time_zone_id(*con_id, zone); }
             false
         });
+        self.completed.hours.remove(&join_key);
         let waited = self.pending_schedule_pair.iter().any(|p| !p.ready && p.join_key == join_key);
         // Kept for the session: the next row with this key does not wait.
         self.schedules.insert(join_key.clone(), (utc_day(), sched.clone()));
@@ -4047,6 +4203,34 @@ impl CcpState {
             hb.last_ccp_sent = Instant::now();
         } else {
             log::warn!("secdef request req_id={} queued with no CCP socket", req_id);
+        }
+        self.pending_secdef.push((req_id, true, Instant::now() + SECDEF_TIMEOUT));
+    }
+
+    /// The definition of a contract on one venue, for a contract details
+    /// request made on that venue and answered with the smart-routed record
+    /// (the reference 10.51, paper, regular hours 13/11/2026: IBM, KO and
+    /// SPY asked on OVERNIGHT, the first request of a process included; each
+    /// row is the venue's: its exchange, its 23 order types, its own
+    /// trading hours, no aggregated group). Its answer is the row.
+    fn send_venue_definition(&mut self, req_id: ReqId, con_id: i64, exchange: &str, ccp_conn: &mut Option<Connection>, hb: &mut HeartbeatState) {
+        if let Some(conn) = ccp_conn.as_mut().filter(|_| !self.disconnected) {
+            let name = format!("{}{}", crate::control::contracts::SECDEF_MSG_NAME, req_id);
+            let con_id_str = con_id.to_string();
+            let ts = chrono_free_timestamp();
+            let _ = conn.send_fix(&[
+                (fix::TAG_MSG_TYPE, "c"),
+                (fix::TAG_SENDING_TIME, &ts),
+                (crate::control::contracts::TAG_SECURITY_REQ_ID, &name),
+                (crate::control::contracts::TAG_SECURITY_REQ_TYPE, "2"),
+                (146, "1"),
+                (crate::control::contracts::TAG_IB_CON_ID, &con_id_str),
+                (6004, exchange),
+            ]);
+            hb.last_ccp_sent = Instant::now();
+            log::info!("Venue definition asked: req_id={} con_id={} exchange={}", req_id, con_id, exchange);
+        } else {
+            log::warn!("venue definition req_id={} queued with no CCP socket", req_id);
         }
         self.pending_secdef.push((req_id, true, Instant::now() + SECDEF_TIMEOUT));
     }
@@ -4330,9 +4514,19 @@ impl CcpState {
         let batch = response_req_id.as_deref()
             .is_some_and(|r| r.starts_with(crate::control::contracts::SECDEF_SMALL_BATCH_NAME));
         for (i, def) in records.iter().enumerate() {
-            if !records[..i].iter().any(|d| d.con_id == def.con_id)
-                && !(batch && shared.reference.get_contract(def.con_id).is_some())
-            {
+            if records[..i].iter().any(|d| d.con_id == def.con_id) {
+                continue;
+            }
+            // The local symbol of the definition: a trade report of a stock
+            // of another market carries another code.
+            shared.reference.note_definition_symbol(def.con_id, &def.local_symbol);
+            if batch && shared.reference.get_contract(def.con_id).is_some() {
+                // Its position row still shows the definition's primary
+                // exchange and trading class (the reference 10.51, paper,
+                // regular hours 12/11/2026: SPY, sold on another venue
+                // earlier that day, in a position row of a later process).
+                shared.reference.note_position_venue(def.con_id, &def.primary_exchange, &def.trading_class);
+            } else {
                 self.cache_definition(def, shared);
             }
         }
@@ -4414,10 +4608,55 @@ impl CcpState {
         }
         if records.is_empty() && continuous.is_empty() {
             // No record: never a conId 0 row (ibx#400).
+            self.venue_lookups.retain(|v| v.0 != req_id);
             self.no_security_definition(req_id, shared, ccp_conn, hb);
             return;
         }
         let lookup = self.take_lookup(req_id);
+        // A request on a venue answered with smart-routed records alone:
+        // the rows are the venue's own definitions, asked contract by
+        // contract in the order of the records (see
+        // `send_venue_definition`).
+        if !single_shot && !internal_lookup(req_id) && continuous.is_empty()
+            && let Some(venue) = lookup.as_ref().map(|l| l.exchange.as_str()).filter(|e| !matches!(*e, "" | "SMART" | "BEST"))
+            && records.iter().all(|d| d.con_id != 0 && d.exchange == "SMART")
+        {
+            let mut con_ids: std::collections::VecDeque<i64> = std::collections::VecDeque::new();
+            for d in &records {
+                if !con_ids.contains(&d.con_id) {
+                    con_ids.push_back(d.con_id);
+                }
+            }
+            let venue = venue.to_string();
+            // The smart route's market rule, for the venue's row.
+            for d in &records {
+                if let Some(rule) = d.market_rule_id {
+                    self.market_rule_by_exchange.insert((d.con_id, d.exchange.clone()), rule);
+                }
+            }
+            if let Some(first) = con_ids.pop_front() {
+                self.send_venue_definition(req_id, first, &venue, ccp_conn, hb);
+                self.venue_lookups.push((req_id, venue, con_ids));
+                return;
+            }
+        }
+        // The answer of a venue's definition: the next contract is asked,
+        // the end comes after the last one's row. Its row has the market
+        // rule of each of its exchanges, as a row of the lookup itself
+        // (27 rules on the reference's row of IBM on OVERNIGHT).
+        let mut venue_row = false;
+        if single_shot && let Some(i) = self.venue_lookups.iter().position(|v| v.0 == req_id) {
+            venue_row = true;
+            match self.venue_lookups[i].2.pop_front() {
+                Some(next) => {
+                    let venue = self.venue_lookups[i].1.clone();
+                    self.send_venue_definition(req_id, next, &venue, ccp_conn, hb);
+                }
+                None => {
+                    self.venue_lookups.swap_remove(i);
+                }
+            }
+        }
         let multiplier = lookup.as_ref().and_then(|l| l.filters.multiplier.parse::<f64>().ok());
         // The request symbol is the CUSIP of a bond row when it reads as
         // one (as the reference does, ibx#436).
@@ -4451,8 +4690,25 @@ impl CcpState {
             // The definition of a completed order's contract: its trading
             // hours are asked next, as the reference (07/10/2026: IBM's
             // right after its definition; ibx#695).
-            if self.completed.lookups.remove(&req_id) {
-                self.ask_order_schedule(records.first(), shared, ccp_conn, hb);
+            if let Some(con_id) = self.completed.lookups.remove(&req_id) {
+                let def = records.iter().find(|d| d.con_id == con_id).or(records.first());
+                // Its zone is not known yet: the answer waits for these
+                // hours, the times of its rows are written in their zone.
+                if self.ask_order_schedule(def, shared, ccp_conn, hb).is_some() && let Some(def) = def {
+                    self.completed.hours.insert(def.join_key.clone());
+                }
+                // No record: nothing to wait for.
+                self.completed.defs.remove(&con_id);
+            } else {
+                // A contract of another market looked up for the portfolio:
+                // its trading hours give the zone the times of its
+                // executions are written in (the reference 10.51, paper,
+                // 13/11/2026: a BMW execution of the day in MET).
+                for def in records.iter().filter(|d| !d.join_key.is_empty() && !d.join_key.starts_with("1/")) {
+                    if shared.reference.time_zone_id(def.con_id).is_none() {
+                        self.ask_order_schedule(Some(def), shared, ccp_conn, hb);
+                    }
+                }
             }
             return;
         }
@@ -4479,6 +4735,15 @@ impl CcpState {
         // 3 of 3, the class 0 to 3 ms after the future's answer, the
         // preferred definition 4 to 15 ms after it, the trading hours 4 to
         // 13 ms after its answer).
+        // The company of a contract that is no derivative is known from its
+        // own answer: a derivative of it asked later in the session takes
+        // it at once (the reference 10.51, paper, 13/11/2026: AAPL's
+        // contract details, then those of an AAPL option, whose only row
+        // has the industry, the category and the subcategory).
+        for d in records.iter().filter(|d| d.under_con_id <= 0 && !d.industry.is_empty()) {
+            self.company_by_underlying.entry(d.con_id)
+                .or_insert_with(|| (d.industry.clone(), d.category.clone(), d.subcategory.clone()));
+        }
         let mut futures_preferred: Vec<i64> = Vec::new();
         for def in records.iter_mut().filter(|d| d.under_con_id > 0 && d.industry.is_empty()) {
             let under = def.under_con_id;
@@ -4508,7 +4773,7 @@ impl CcpState {
         for under in futures_preferred {
             self.send_underlying_preferred(under, context, ccp_conn, hb);
         }
-        let by_symbol = !single_shot && !contracts::secdef_response_is_last(msg);
+        let by_symbol = venue_row || (!single_shot && !contracts::secdef_response_is_last(msg));
         // The rest of the request (its per-exchange lookups, its trading
         // hours, its rows) waits for the company's answer and, when asked,
         // for the underlying's preferred definition, as the reference
@@ -4916,9 +5181,9 @@ impl CcpState {
         // (ibx#486).
         shared.reference.cache_market_name(def.con_id, &def.primary_suffix);
         self.try_release_scanner_enrichments(def.con_id, shared);
-        if self.completed.defs.remove(&def.con_id) && self.completed.defs.is_empty() && self.completed.ended {
-            self.completed_deliver(shared);
-        }
+        // The answer is given at the next sweep, once the trading hours
+        // asked for its contracts came too.
+        self.completed.defs.remove(&def.con_id);
     }
 
     /// reqCompletedOrders (ibx#695): answered from the session's answer
@@ -4965,7 +5230,7 @@ impl CcpState {
     /// wait for them (at most `COMPLETED_DEFS_WAIT`).
     fn completed_end(&mut self, shared: &SharedState) {
         self.completed.ended = true;
-        if self.completed.defs.is_empty() {
+        if self.completed.defs.is_empty() && self.completed.hours.is_empty() {
             self.completed_deliver(shared);
             return;
         }
@@ -4977,8 +5242,19 @@ impl CcpState {
     fn completed_deliver(&mut self, shared: &SharedState) {
         let mut rows = self.completed.reading.take().unwrap_or_default();
         for row in &mut rows {
-            if let Some(known) = shared.reference.get_contract(row.0.con_id) {
-                row.0.trading_class = known.trading_class;
+            // The trading class of its definition, also for a contract the
+            // cache holds from a trade report of the day (the reference
+            // 10.51, paper, 13/11/2026: XETRA for BMW, traded that day).
+            let class = shared.reference.get_contract(row.0.con_id).map(|k| k.trading_class).filter(|c| !c.is_empty())
+                .or_else(|| shared.reference.position_venue(row.0.con_id).map(|(_, class)| class).filter(|c| !c.is_empty()));
+            if let Some(class) = class {
+                row.0.trading_class = class;
+            }
+            // Its time in the zone of its contract.
+            if let Some(time) = shared.reference.time_zone_id(row.0.con_id)
+                .and_then(|zone| crate::client_core::exec_time_rezoned(&row.2.completed_time, &zone))
+            {
+                row.2.completed_time = time;
             }
         }
         for api_only in std::mem::take(&mut self.completed.waiting) {
@@ -4989,13 +5265,14 @@ impl CcpState {
         self.completed.ended = false;
         self.completed.defs.clear();
         self.completed.to_ask.clear();
+        self.completed.hours.clear();
         self.completed.deadline = None;
     }
 
     /// An answer whose definitions did not all come in time is given as it
     /// is.
     pub(crate) fn sweep_completed_orders(&mut self, shared: &SharedState, ccp_conn: &mut Option<Connection>, hb: &mut HeartbeatState) {
-        for con_id in std::mem::take(&mut self.completed.to_ask) {
+        for (con_id, exchange) in std::mem::take(&mut self.completed.to_ask) {
             let req_id = self.next_internal_secdef_id;
             self.next_internal_secdef_id = self.next_internal_secdef_id.wrapping_add(1).max(0xF000_0000);
             if let Some(conn) = ccp_conn.as_mut() {
@@ -5006,15 +5283,21 @@ impl CcpState {
                 let ts = chrono_free_timestamp();
                 let _ = conn.send_fix(&[
                     (fix::TAG_MSG_TYPE, "c"), (fix::TAG_SENDING_TIME, &ts), (320, &name), (321, "2"), (146, "1"),
-                    (6008, &con_id_str), (6004, "BEST"),
+                    (6008, &con_id_str), (6004, &exchange),
                 ]);
                 hb.last_ccp_sent = Instant::now();
             }
             self.pending_secdef.push((ReqId::from(req_id), true, Instant::now() + SECDEF_TIMEOUT));
-            self.completed.lookups.insert(ReqId::from(req_id));
+            self.completed.lookups.insert(ReqId::from(req_id), con_id);
         }
-        if self.completed.ended && self.completed.deadline.is_some_and(|d| Instant::now() >= d) {
-            log::warn!("Completed orders: {} definitions did not come in time", self.completed.defs.len());
+        if !self.completed.ended || self.completed.reading.is_none() {
+            return;
+        }
+        if self.completed.defs.is_empty() && self.completed.hours.is_empty() {
+            self.completed_deliver(shared);
+        } else if self.completed.deadline.is_some_and(|d| Instant::now() >= d) {
+            log::warn!("Completed orders: {} definitions and {} trading hours did not come in time",
+                self.completed.defs.len(), self.completed.hours.len());
             self.completed_deliver(shared);
         }
     }
@@ -5085,6 +5368,7 @@ impl CcpState {
         // Not while a fan-out still holds rows of the request (ibx#689).
         if !self.pending_schedule_pair.iter().any(|p| p.api_req_id == req_id)
             && !self.pending_fanout.iter().any(|p| p.api_req_id == req_id)
+            && !self.venue_lookups.iter().any(|v| v.0 == req_id)
         {
             shared.reference.push_contract_details_end(req_id);
             emit(event_tx, Event::ContractDetailsEnd(req_id));
@@ -7065,6 +7349,33 @@ mod tests {
         assert!(context.what_ifs.is_empty());
     }
 
+    // The reference 10.51, paper, regular hours 13/11/2026: the refusal of
+    // a product without a key information document, as error 201 gives it.
+    #[test]
+    fn the_refusal_for_a_missing_information_document_has_the_references_line_breaks() {
+        let server = "No Trading Permission, Customer Ineligible; Ineligibility reasons: We're sorry but you cannot trade \
+this product based upon your classification as a \"Retail\" client under MiFID regulations. While this classification \
+entitles you to the widest range of regulatory protections, it also introduces product eligibility considerations. \
+Specifically, you cannot trade this product because it does not have a Key Information Document (KID) or does not have \
+one in a language approved for your country. To learn more about this regulation and KIDs, or, if you believe you qualify \
+as a \"Professional\" client and are exempt from this restriction, see https://example.com/faq/1136192471 .";
+        let shown = shown_reject_reason(server);
+        let lines: Vec<&str> = shown.split("<br>").collect();
+        assert_eq!(lines.len(), 8, "{shown}");
+        assert_eq!(lines[0], "No Trading Permission, Customer Ineligible; Ineligibility reasons:");
+        assert!(lines[1].starts_with("We're sorry") && lines[1].ends_with("under MiFID "), "{}", lines[1]);
+        assert!(lines[2].starts_with("regulations.") && lines[2].ends_with("it also "), "{}", lines[2]);
+        assert!(lines[3].starts_with("introduces") && lines[3].ends_with("it does not"), "{}", lines[3]);
+        assert!(lines[4].starts_with(" have a Key") && lines[4].ends_with("To learn "), "{}", lines[4]);
+        assert!(lines[5].starts_with("more about") && lines[5].ends_with("are exempt "), "{}", lines[5]);
+        assert!(lines[6].starts_with("from this restriction") && lines[6].ends_with("1136192471"), "{}", lines[6]);
+        assert_eq!(lines[7], " .");
+        // The text without the marks is the server's, but for the first space.
+        assert_eq!(shown.replace("<br>", "").len() + 1, server.len());
+        // Any other reason is the server's.
+        assert_eq!(shown_reject_reason("YOUR ORDER IS NOT ACCEPTED."), "YOUR ORDER IS NOT ACCEPTED.");
+    }
+
     // ibx#462: a reject report of a preview
     // (execution type or order status rejected, not a status report) gives
     // error 201 alone; a status report with the rejected status is the
@@ -7660,6 +7971,80 @@ mod tests {
         let updates = shared.orders.drain_order_updates();
         let last = updates.iter().rev().find(|u| u.order_id == 44).expect("a status");
         assert_eq!((last.status, last.remaining_qty_fixed), (crate::types::OrderStatus::Cancelled, 2 * crate::types::QTY_SCALE));
+    }
+
+    // ibx#751 (the reference 10.51, paper, regular hours 12/11/2026, a scale
+    // order of 2 with a profit taker and auto-reset): a status report of a
+    // partly filled order that no venue holds shows PreSubmitted until its
+    // next level works; the order's quantity grows with what it has filled
+    // and has left; cancelled, its remaining is what was left.
+    #[test]
+    fn a_scale_order_between_its_levels() {
+        use crate::types::{OrderStatus, QTY_SCALE};
+        let (mut ccp, mut context, shared) = ord_status_test_state();
+        let instrument = context.market.try_register(265598).unwrap();
+        context.insert_order(crate::types::Order::new(45, instrument, Side::Buy, 2, 355 * PRICE_SCALE, b'2', b'0', 0));
+        let mut report = |pairs: &[(u32, &str)], context: &mut Context| {
+            let mut frame = exec_report_frame(pairs);
+            frame.insert(11, "45.0".to_string());
+            frame.entry(38).or_insert_with(|| "2".to_string());
+            ccp.handle_exec_report(&fix::field_view(&frame), context, &shared, &None, "");
+            (context.order(45).map(|o| o.status), shared.orders.drain_order_updates().last().map(|u| (u.status, u.filled_qty_fixed / QTY_SCALE, u.remaining_qty_fixed / QTY_SCALE)))
+        };
+        let fill = |id: &'static str, cum: &'static str, leaves: &'static str| vec![(39, "1"), (150, "1"), (20, "0"), (17, id), (32, "1"), (31, "355.57"),
+            (14, cum), (151, leaves), (100, "NASDAQ"), (198, "NASDAQ")];
+        assert_eq!(report(&[(39, "6"), (150, "6"), (20, "3"), (198, "NONE"), (14, "0"), (151, "2")], &mut context).0, Some(OrderStatus::PreSubmitted));
+        assert_eq!(report(&[(39, "0"), (150, "0"), (20, "0"), (198, "IBKRATS"), (14, "0"), (151, "2")], &mut context).0,
+            Some(OrderStatus::Submitted));
+        // A level fills: the order stays as it was, then no venue holds it.
+        assert_eq!(report(&fill("e1", "1", "1"), &mut context).0, Some(OrderStatus::PartiallyFilled));
+        assert_eq!(report(&[(39, "1"), (150, "1"), (20, "3"), (198, "NONE"), (14, "1"), (151, "1")], &mut context),
+            (Some(OrderStatus::PreSubmitted), Some((OrderStatus::PreSubmitted, 1, 1))));
+        // The next level works, fills, and the order starts again: 2 filled
+        // and 2 left of an order of 2.
+        assert_eq!(report(&[(39, "5"), (150, "5"), (20, "0"), (198, "NASDAQ"), (14, "1"), (151, "1")], &mut context).0,
+            Some(OrderStatus::Submitted));
+        report(&fill("e2", "2", "2"), &mut context);
+        assert_eq!(report(&[(39, "1"), (150, "1"), (20, "3"), (198, "NONE"), (14, "2"), (151, "2")], &mut context),
+            (Some(OrderStatus::PreSubmitted), Some((OrderStatus::PreSubmitted, 2, 2))));
+        assert_eq!(shared.orders.get_order_info(45).unwrap().order.total_quantity, 4.0);
+        // A fill of an order no venue holds leaves it PreSubmitted.
+        assert_eq!(report(&fill("e3", "3", "2"), &mut context).0, Some(OrderStatus::PreSubmitted));
+        report(&[(39, "1"), (150, "1"), (20, "3"), (198, "NONE"), (38, "3"), (14, "3"), (151, "2")], &mut context);
+        assert_eq!(shared.orders.get_order_info(45).unwrap().order.total_quantity, 5.0);
+        // Cancelled: 2 remaining, though the report gives none left.
+        let (_, last) = report(&[(11, "45.1"), (41, "45.0"), (39, "4"), (150, "4"), (20, "0"), (198, "NONE"), (38, "3"), (14, "3"), (151, "0")], &mut context);
+        assert_eq!(last, Some((OrderStatus::Cancelled, 3, 2)));
+    }
+
+    // The reference 10.51, paper, regular hours 12/11/2026 (a fresh process
+    // after 30 fills of the day, three of them of orders cancelled since,
+    // gave no order at the connection and none to reqAllOpenOrders): an
+    // execution of the day given again at the logon makes no order of an
+    // order this session does not hold, and no open order of its entry; the
+    // execution itself is kept for reqExecutions. A negative API order id
+    // of a report is noted for the next profit taker (ibx#751).
+    #[test]
+    fn an_execution_given_again_at_the_logon_makes_no_order() {
+        let (mut ccp, mut context, shared) = ord_status_test_state();
+        context.market.try_register(265598).unwrap();
+        let replayed: std::collections::HashMap<u32, String> = [(11u32, "539615664.0"), (97, "Y"), (17, "0000e0d5.01"), (150, "1"), (20, "0"), (39, "1"),
+            (55, "AAPL"), (54, "2"), (38, "3"), (40, "2"), (44, "355.63"), (32, "1"), (31, "355.63"), (14, "2"), (6, "355.63"), (151, "1"),
+            (6008, "265598"), (6121, "-7"), (6119, "198"), (100, "NASDAQ"), (198, "NASDAQ")]
+            .into_iter().map(|(t, v)| (t, v.to_string())).collect();
+        ccp.handle_exec_report(&fix::field_view(&replayed), &mut context, &shared, &None, "");
+        assert!(context.order(539615664).is_none() && context.order(-7).is_none(), "no order of the session");
+        assert!(shared.orders.drain_order_updates().is_empty(), "no order callback");
+        assert!(shared.orders.drain_open_orders().is_empty(), "no open order");
+        assert_eq!(shared.orders.drain_untracked_executions().len(), 1, "the execution is kept");
+        assert_eq!(shared.orders.lowest_child_id(), -7);
+        // The same report without the mark is a live one: the order of
+        // another session, working.
+        let mut live = replayed.clone();
+        live.remove(&97);
+        live.insert(17, "0000e0d5.02".to_string());
+        ccp.handle_exec_report(&fix::field_view(&live), &mut context, &shared, &None, "");
+        assert_eq!(shared.orders.drain_open_orders().len(), 1);
     }
 
     // ibx#329: the parent id came from the OCA group, so every order of an
@@ -9081,6 +9466,41 @@ mod tests {
         }
     }
 
+    // The rows of reqCompletedOrders (the reference 10.51, paper,
+    // 13/11/2026, the 63 orders of the day on both sides): an order given
+    // as a cash amount shows the amount and no quantity, a refusal without
+    // text its reason code, and a row the two flags of the opening, the
+    // kind of its OCA group and the date a GTC order is cancelled at.
+    #[test]
+    fn a_completed_row_shows_the_cash_amount_the_opening_flags_the_oca_kind_and_the_cancel_date() {
+        let row = |fields: &[(u32, &str)]| {
+            let mut map = std::collections::HashMap::new();
+            for (t, v) in fields {
+                map.insert(*t, v.to_string());
+            }
+            completed_row(&fix::field_view(&map), "DU1", false)
+        };
+        let (contract, order, state, api) = row(&[(11, "598155790.0"), (39, "8"), (103, "-1"), (167, "FUND"), (55, "VFIAX"),
+            (38, "1"), (152, "100"), (54, "1"), (40, "1"), (59, "0"), (6008, "48013549"), (15, "USD"), (6004, "FUNDSERV"),
+            (6088, "Socket")]);
+        assert!(api);
+        assert_eq!((contract.con_id, order.cash_qty, order.total_quantity), (48013549, 100.0, 0.0));
+        assert_eq!(state.completed_status, "Rejected by System:\n-1");
+
+        crate::gateway::set_machine_zone_for_test(Some("Europe/Paris"));
+        let (_, order, state, _) = row(&[(11, "17378605.1"), (39, "4"), (167, "CS"), (55, "AXTI"), (38, "1"), (99, "13.05"),
+            (54, "2"), (40, "3"), (59, "1"), (6596, "20270331-20:00:00"), (583, "group"), (6209, "ReduceOnFillWBlock"),
+            (6524, "1"), (6562, "1"), (6008, "4726868"), (15, "USD"), (6004, "BEST")]);
+        crate::gateway::set_machine_zone_for_test(None);
+        assert_eq!((order.oca_type, order.allow_pre_open, order.ignore_open_auction), (2, true, true));
+        assert_eq!(order.auto_cancel_date, "20270331 22:00:00 CET");
+        assert_eq!((order.cash_qty, order.total_quantity), (f64::MAX, 1.0));
+        assert_eq!(state.completed_status, "Cancelled by Trader");
+        let (_, _, state, _) = row(&[(11, "1899552049.0"), (39, "2"), (167, "CS"), (55, "AAPL"), (38, "6"), (14, "6"), (54, "2"),
+            (40, "1"), (59, "0"), (6008, "265598"), (15, "USD"), (6004, "BEST")]);
+        assert_eq!(state.completed_status, "Filled Size: 6");
+    }
+
     // ibx#466: an order of this session is held under its API order id and
     // goes out under a server id of the order id generator. Its reports
     // come under the server id: they reach the order, with that id as the
@@ -9896,6 +10316,76 @@ mod tests {
         assert_eq!(shared.reference.drain_contract_details().len(), 2);
     }
 
+    // The reference 10.51, paper, regular hours 13/11/2026: a stock's
+    // contract details asked on OVERNIGHT; the lookup's answer is the
+    // smart-routed record, the row given is the venue's own definition.
+    #[test]
+    fn details_asked_on_a_venue_answered_with_the_smart_record_give_the_venues_row() {
+        let (mut ccp, mut context, shared) = u186_test_state();
+        let (client, mut server) = socket_pair();
+        let mut conn = Some(Connection::new_mem(client));
+        let mut hb = HeartbeatState::new();
+        ccp.send_secdef_request_by_symbol(51, "IBM", "STK", "OVERNIGHT", "USD", &Default::default(), &mut conn, &mut hb);
+        let _ = ccp_messages_sent(&mut server);
+        let smart = pipe_msg("35=d|320=FixSecDefReqBySymbol51|323=4|55=IBM|167=STK|207=BEST|6008=8314|6031=26|\
+             146=0|6344=1|6008=8314|6046=BEST,NYSE,OVERNIGHT,");
+        ccp.process_ccp_message(&smart, &mut conn, &mut context, &shared, &None, &mut hb, "DU1");
+        // One question: the contract on the venue; no row, no end yet.
+        let sent = ccp_messages_sent(&mut server);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(sent[0].contains("|320=SecDefReqMsgReqByConid") && sent[0].ends_with("|321=2|146=1|6008=8314|6004=OVERNIGHT"), "{sent:?}");
+        assert!(shared.reference.drain_contract_details().is_empty());
+        assert!(shared.reference.drain_contract_details_end().is_empty());
+        let venue = pipe_msg("35=d|320=SecDefReqMsgReqByConid51|323=4|55=IBM|167=STK|207=OVERNIGHT|6008=8314|6031=26|\
+             146=0|6344=1|6008=8314|6046=BEST,NYSE,OVERNIGHT,");
+        ccp.process_ccp_message(&venue, &mut conn, &mut context, &shared, &None, &mut hb, "DU1");
+        // The rule of its other exchange is asked; the row comes with it.
+        let asked = ccp_messages_sent(&mut server);
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert!(asked[0].ends_with("|6008=8314|6004=NYSE"), "{asked:?}");
+        assert!(shared.reference.drain_contract_details().is_empty());
+        let rid = asked[0].split('|').find_map(|f| f.strip_prefix("320=")).unwrap().to_string();
+        let rule = pipe_msg(&format!("35=d|320={rid}|323=4|55=IBM|167=STK|207=NYSE|6008=8314|6031=27|146=0|6344=0"));
+        ccp.process_ccp_message(&rule, &mut conn, &mut context, &shared, &None, &mut hb, "DU1");
+        let rows = shared.reference.drain_contract_details();
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].0, rows[0].1.con_id, rows[0].1.exchange.as_str()), (51, 8314, "OVERNIGHT"));
+        assert_eq!(rows[0].1.market_rule_ids, "26,27,26", "the smart route's, then each exchange's");
+        assert_eq!(shared.reference.drain_contract_details_end(), vec![51]);
+        assert!(ccp.venue_lookups.is_empty() && ccp.pending_secdef.is_empty() && ccp.pending_fanout.is_empty());
+
+        // A venue the server answers itself: its record is the row.
+        ccp.send_secdef_request_by_symbol(52, "IBM", "STK", "OVERNIGHT", "USD", &Default::default(), &mut conn, &mut hb);
+        let _ = ccp_messages_sent(&mut server);
+        let own = pipe_msg("35=d|320=FixSecDefReqBySymbol52|323=4|55=IBM|167=STK|207=OVERNIGHT|6008=8314|6031=26|\
+             146=0|6344=1|6008=8314|6046=BEST,NYSE,OVERNIGHT,");
+        ccp.process_ccp_message(&own, &mut conn, &mut context, &shared, &None, &mut hb, "DU1");
+        assert!(ccp.venue_lookups.is_empty());
+        assert!(!ccp_messages_sent(&mut server).iter().any(|m| m.contains("SecDefReqMsgReqByConid")));
+        assert_eq!(shared.reference.drain_contract_details().len(), 1);
+        assert_eq!(shared.reference.drain_contract_details_end(), vec![52]);
+
+        // Two contracts in the smart answer: asked one after the other,
+        // one end after the second row; a venue's lookup that finds
+        // nothing ends the request with the error.
+        ccp.send_secdef_request_by_symbol(53, "XY", "STK", "OVERNIGHT", "", &Default::default(), &mut conn, &mut hb);
+        let _ = ccp_messages_sent(&mut server);
+        let two = pipe_msg("35=d|320=FixSecDefReqBySymbol53|323=4|55=XY|167=STK|207=BEST|6008=1|6031=26|55=XY|167=STK|207=BEST|6008=2|6031=26|\
+             146=0|6344=2|6008=1|6046=BEST,OVERNIGHT,|6008=2|6046=BEST,OVERNIGHT,");
+        ccp.process_ccp_message(&two, &mut conn, &mut context, &shared, &None, &mut hb, "DU1");
+        let answer = |con_id: u32| pipe_msg(&format!(
+            "35=d|320=SecDefReqMsgReqByConid53|323=4|55=XY|167=STK|207=OVERNIGHT|6008={con_id}|6031=26|146=0|6344=1|6008={con_id}|6046=BEST,OVERNIGHT,"));
+        assert!(ccp_messages_sent(&mut server).iter().any(|m| m.ends_with("|6008=1|6004=OVERNIGHT")));
+        ccp.process_ccp_message(&answer(1), &mut conn, &mut context, &shared, &None, &mut hb, "DU1");
+        assert!(ccp_messages_sent(&mut server).iter().any(|m| m.ends_with("|6008=2|6004=OVERNIGHT")));
+        assert!(shared.reference.drain_contract_details_end().is_empty(), "the second contract is on its way");
+        ccp.process_ccp_message(&answer(2), &mut conn, &mut context, &shared, &None, &mut hb, "DU1");
+        let ids: Vec<i64> = shared.reference.drain_contract_details().iter().map(|(_, d)| d.con_id).collect();
+        assert_eq!(ids, [1, 2]);
+        assert_eq!(shared.reference.drain_contract_details_end(), vec![53]);
+        assert!(ccp.venue_lookups.is_empty());
+    }
+
     // ibx#689 (the reference 10.51's recording of a whole option chain,
     // paper 14/10/2026: 2229 rows in the lookup's order, each after its own
     // answers): the rows leave in the lookup's order as their answers come,
@@ -10342,6 +10832,25 @@ mod tests {
         assert_eq!(shared.reference.drain_contract_details().len(), 5);
         assert_eq!(shared.reference.drain_contract_details_end(), vec![22]);
         assert!(ccp.pending_schedule_pair.is_empty());
+    }
+
+    // ibx#762: the answer to the announce of the restart token. Taken (no
+    // error text, observed on paper 18/11/2026): the token is kept; an
+    // error text: the session forgets it.
+    #[test]
+    fn a_refused_restart_token_announce_is_flagged() {
+        let mut context = Context::new();
+        let shared = SharedState::new();
+        let mut ccp = CcpState::new();
+        let (client, _server) = socket_pair();
+        let mut conn = Some(Connection::new_mem(client));
+        let mut hb = HeartbeatState::new();
+        let taken = pipe_msg("35=U|52=20261118-10:24:33|6040=115");
+        ccp.process_ccp_message(&taken, &mut conn, &mut context, &shared, &None, &mut hb, "DU1");
+        assert!(!ccp.restart_token_refused);
+        let refused = pipe_msg("35=U|52=20261118-10:24:33|6040=115|58=not allowed");
+        ccp.process_ccp_message(&refused, &mut conn, &mut context, &shared, &None, &mut hb, "DU1");
+        assert!(ccp.restart_token_refused);
     }
 
     /// The class named by a permission question, or None for another
@@ -11655,6 +12164,21 @@ mod tests {
         let entry = recovery_frame(900_012, 1_005);
         ccp.handle_exec_report(&fix::field_view(&entry), &mut context, &shared, &None, "");
         assert_eq!(shared.orders.get_order_info(900_012).expect("order info").order.use_price_mgmt_algo, 1);
+
+        // ibx#767: a new order of this session written without the flag
+        // shows 0 even when the server echoes it on (an Adaptive stop order,
+        // the reference 10.51, 23/11/2026); one written with it shows 1
+        // even on a report without it.
+        context.price_mgmt_written.insert(900_013);
+        let mut entry = recovery_frame(900_013, 1_005);
+        entry.insert(8339, "1".into());
+        ccp.handle_exec_report(&fix::field_view(&entry), &mut context, &shared, &None, "");
+        assert_eq!(shared.orders.get_order_info(900_013).expect("order info").order.use_price_mgmt_algo, 0);
+        context.price_mgmt_written.insert(900_014);
+        context.price_mgmt_sent.insert(900_014);
+        let entry = recovery_frame(900_014, 1_005);
+        ccp.handle_exec_report(&fix::field_view(&entry), &mut context, &shared, &None, "");
+        assert_eq!(shared.orders.get_order_info(900_014).expect("order info").order.use_price_mgmt_algo, 1);
     }
 
     // ibx#605 (the reference 10.51, paper, regular hours, 19/10/2026):
@@ -12383,6 +12907,40 @@ mod tests {
         assert!(context.order(90).is_none(), "the order is retired");
         assert_eq!(context.finished_status(90), Some(crate::types::OrderStatus::Filled));
         assert_eq!(shared.orders.drain_completed_orders().len(), 1);
+    }
+
+    // ibx#765: the Filled report of an order can come before its last print
+    // (a scale order's last level, 23/11/2026): the print that follows is a
+    // fill of the order, with its execution, not of an unknown order.
+    #[test]
+    fn a_last_print_after_the_filled_report_is_a_fill_of_the_order() {
+        let mut ccp = CcpState::new();
+        let mut context = Context::new();
+        let shared = SharedState::new();
+        let instrument = context.market.try_register(1005).unwrap();
+        context.insert_order(crate::types::Order::new(90, instrument, Side::Buy, 300, 15 * PRICE_SCALE, b'2', b'0', 0));
+        ccp.handle_exec_report(&fix::field_view(&fill_frame("e1", 200, "10", 200, "10", 100)), &mut context, &shared, &None, "");
+        assert_eq!(shared.orders.drain_fills().len(), 1);
+
+        // The Filled report with no print, then the print.
+        ccp.handle_exec_report(&fix::field_view(&fill_frame("s-filled", 0, "0", 300, "10", 0)), &mut context, &shared, &None, "");
+        assert!(context.order(90).is_none(), "the order ends at its Filled report");
+        ccp.handle_exec_report(&fix::field_view(&fill_frame("e2", 100, "10", 300, "10", 0)), &mut context, &shared, &None, "");
+
+        let fills = shared.orders.drain_fills();
+        assert_eq!(fills.len(), 1, "the late print is a fill of the order");
+        assert_eq!(fills[0].order_id, 90);
+        assert_eq!(fills[0].qty_fixed, 100 * crate::types::QTY_SCALE);
+        assert_eq!(fills[0].remaining_fixed, 0);
+        assert_eq!(context.position_fixed(instrument), 300 * crate::types::QTY_SCALE);
+        assert!(shared.orders.drain_untracked_executions().is_empty(), "not an unknown order's fill");
+        assert_eq!(context.finished_status(90), Some(crate::types::OrderStatus::Filled));
+        assert!(context.awaiting_print(90).is_none(), "nothing kept once printed");
+
+        // A copy of the print is not booked again.
+        ccp.handle_exec_report(&fix::field_view(&fill_frame("e2", 100, "10", 300, "10", 0)), &mut context, &shared, &None, "");
+        assert!(shared.orders.drain_fills().is_empty());
+        assert_eq!(context.position_fixed(instrument), 300 * crate::types::QTY_SCALE);
     }
 
     // ibx#330: a final fill whose execution was already seen while the order

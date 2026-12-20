@@ -2307,7 +2307,9 @@ mod tests {
     #[test]
     fn concurrent_history_older_snapshots_cannot_rollback_newer_modify_or_fill() {
         let (mut ccp, mut context, shared) = live_context();
-        let current = working_row(2, "20260102-12:30:00");
+        let mut current = working_row(2, "20260102-12:30:00");
+        // A routed order, not a held scale level between prints (ibx#751).
+        current.insert(198, "NASDAQ".into());
         deliver(&mut ccp, &mut context, &shared, &current);
         let mut fill = current.clone();
         for (tag, value) in [

@@ -1,12 +1,14 @@
 name: Tests
 
-# Offline tests, started by hand (Actions tab or `gh workflow run Tests`):
-# no secret, no network to the servers. The tests that log in are #[ignore]
-# (Rust) or skipped without credentials (Python), so they show as ignored /
-# skipped, never as passed.
+# Offline tests, started by hand (Actions tab or `gh workflow run Tests`),
+# and before each nightly release (prepare-release.yml): no secret, no network to
+# the servers. The tests that log in are #[ignore] (Rust) or skipped
+# without credentials (Python), so they show as ignored / skipped, never as
+# passed.
 
 on:
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
@@ -64,7 +66,10 @@ jobs:
           pip install --quiet maturin pytest
           # The official client library: the comparison report takes its
           # argument names and unset values. Same release as the recordings.
-          pip install --quiet "ibapi @ git+https://github.com/deepentropy/ibapi.git@v10.47.01"
+          # Its repository is private: when it cannot be fetched, the
+          # comparison report tests skip with the reason instead of failing.
+          pip install --quiet "ibapi @ git+https://github.com/deepentropy/ibapi.git@v10.47.01" \
+            || echo "::warning::official client library not installed; the comparison report tests are skipped"
           # With the test helpers, so the scenario replays run (ibx#515).
           maturin develop --locked --features python,test-support
 
@@ -72,3 +77,30 @@ jobs:
         run: |
           . .venv/bin/activate
           python -m pytest tests/python -q -rs -p no:cacheprovider
+
+  cpp:
+    name: C++ library build and tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> build/cpp/cargo"
+
+      - name: The generated sources are the ones the tables give
+        run: python3 cpp/gen/generate.py --check
+
+      - name: Build the library, the examples and the tests
+        run: |
+          cmake -S cpp -B build/cpp -DCMAKE_BUILD_TYPE=Debug -DIBX_BUILD_TESTS=ON
+          cmake --build build/cpp -j 4
+
+      # Offline: every field and callback parameter, and the recorded
+      # scenarios replayed through the C++ client. The live session
+      # (live_paper) needs a login and is not run here.
+      - name: Run the tests
+        run: ctest --test-dir build/cpp --output-on-failure

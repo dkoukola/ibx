@@ -72,6 +72,10 @@ pub struct EClient {
     /// the paced requests; the event loop answers them (ibx#565), at their
     /// place among the answers (ibx#532).
     pub(crate) local_calls: Mutex<std::collections::VecDeque<PendingCall>>,
+    /// What the callbacks are made on: the wrapper, or the layer that
+    /// gives it its protobuf callbacks (ibx#725). Decided at the first
+    /// callback, when the wrapper is fully set up.
+    pub(crate) callbacks: pyo3::sync::PyOnceLock<Py<PyAny>>,
 }
 
 /// A request the client answers itself: its turn when the requests are
@@ -141,6 +145,7 @@ impl EClient {
             core: ClientCore::new(),
             connection_time: Mutex::new(None),
             local_calls: Mutex::new(std::collections::VecDeque::new()),
+            callbacks: pyo3::sync::PyOnceLock::new(),
         }
     }
 
@@ -168,6 +173,26 @@ impl EClient {
     /// a passcode ("4", "4.1", "4.2", ``delivery`` how it was sent) or a
     /// temporary code ("6") needs one (ibx#350).
     ///
+    /// About a day after the login the server no longer takes the session's
+    /// token. A reconnect after that presents the restart token the login
+    /// announced (when the server offers them), which the server takes for
+    /// days after the login with the password: no password, no second
+    /// factor (ibx#762). When it is refused too, the reconnect logs in again
+    /// in full, password then second factor, with the same settings
+    /// (``ib_key_timeout_secs``, ``code_provider``). It asks the approval
+    /// again (or calls ``code_provider`` again) in the background; when the
+    /// factor is not given the session ends and ``connectionClosed`` is
+    /// called (ibx#761).
+    ///
+    /// ``restart_token_file``: a file path where a login with the password
+    /// saves its restart token. A later ``connect()`` of the same user on the
+    /// same machine presents it instead of the password and the second
+    /// factor, as the reference does when it restarts itself each day; when
+    /// the server no longer takes it, that ``connect()`` asks the password
+    /// and the second factor and saves the new token. ``None`` (default):
+    /// nothing is kept on disk. The file is a login credential: keep it where
+    /// only you can read it (ibx#762).
+    ///
     /// Multiple ``EClient`` instances can run concurrently in one process; each
     /// owns its own state, sockets, and engine thread, and ``connect()`` does
     /// not serialize across instances. If you pin engines via ``core_id``, give
@@ -185,7 +210,7 @@ impl EClient {
     /// order waits for). ``False`` (default): left out, for the lowest
     /// latency; ``True``: a session's timing comparable with the
     /// reference's. The pacing of requests stays on either way (ibx#564).
-    #[pyo3(signature = (host="cdc1.ibllc.com".to_string(), port=0, client_id=0, username="".to_string(), password="".to_string(), paper=true, core_id=None, ib_key_timeout_secs=None, ib_key_token_sub_type=None, code_provider=None, copied_waits=false))]
+    #[pyo3(signature = (host="cdc1.ibllc.com".to_string(), port=0, client_id=0, username="".to_string(), password="".to_string(), paper=true, core_id=None, ib_key_timeout_secs=None, ib_key_token_sub_type=None, code_provider=None, copied_waits=false, restart_token_file=None))]
     fn connect(
         &self,
         py: Python<'_>,
@@ -200,6 +225,7 @@ impl EClient {
         ib_key_token_sub_type: Option<String>,
         code_provider: Option<Py<PyAny>>,
         copied_waits: bool,
+        restart_token_file: Option<std::path::PathBuf>,
     ) -> PyResult<()> {
         if self.connected.load(Ordering::Relaxed) {
             return Err(PyRuntimeError::new_err("Already connected"));
@@ -216,6 +242,7 @@ impl EClient {
             ib_key_token_sub_type: ib_key_token_sub_type
                 .unwrap_or_else(|| crate::auth::session::IB_KEY_DEFAULT_TOKEN_SUB_TYPE.into()),
             code_provider: code_provider.map(python_code_provider),
+            restart_token_file,
         };
 
         let result = py.detach(|| Gateway::connect(&config));
@@ -264,8 +291,8 @@ impl EClient {
 
         // Fire initial callbacks synchronously, matching official Python ibapi
         // where connect_ack signals "socket ready" before run() is called.
-        self.wrapper.call_method0(py, "connect_ack")?;
-        self.wrapper.call_method1(py, "managed_accounts", (self.managed_accounts_text().as_str(),))?;
+        self.cb(py).call_method0(py, "connect_ack")?;
+        self.cb(py).call_method1(py, "managed_accounts", (self.managed_accounts_text().as_str(),))?;
         // nextValidId once the orders of the logon are known, as the
         // reference sends it (ibx#466).
         // The lock is let go before the wait (see `req_completed_orders`).
@@ -277,7 +304,7 @@ impl EClient {
             }),
             None => 1,
         };
-        self.wrapper.call_method1(py, "next_valid_id", (next_id,))?;
+        self.cb(py).call_method1(py, "next_valid_id", (next_id,))?;
 
         Ok(())
     }
@@ -359,7 +386,7 @@ impl EClient {
         }
 
         // Signal disconnection to wrapper
-        self.wrapper.call_method0(py, "connection_closed")?;
+        self.cb(py).call_method0(py, "connection_closed")?;
 
         Ok(())
     }
@@ -371,6 +398,19 @@ impl EClient {
 }
 
 impl EClient {
+    /// What the callbacks are made on: the wrapper, or the layer that gives
+    /// it each protobuf callback before the plain one when it defines any
+    /// (ibx#725).
+    pub(crate) fn cb(&self, py: Python<'_>) -> &Py<PyAny> {
+        self.callbacks.get_or_init(py, || super::proto_forms::callbacks(py, &self.wrapper))
+    }
+
+    /// The layer of the protobuf callbacks, when the wrapper defines any.
+    pub(crate) fn proto(&self, py: Python<'_>) -> Option<&Py<PyAny>> {
+        let callbacks = self.cb(py);
+        (!callbacks.is(&self.wrapper)).then_some(callbacks)
+    }
+
     /// A request on a client that is not connected: the reference reports
     /// error 504 "Not connected" through `error()` and returns, it does not
     /// raise. `id` is the request's id, or -1 when it has none. Returns the
@@ -383,7 +423,7 @@ impl EClient {
             return self.core.requests_ignored().then_some(Ok(()));
         }
         Some(Python::attach(|py| {
-            match self.wrapper.call_method1(py, "error", (id, 504i64, "Not connected", "")) {
+            match self.cb(py).call_method1(py, "error", (id, 504i64, "Not connected", "")) {
                 Ok(_) => Ok(()),
                 Err(e) => dispatch::callback_raised(py, "error", e),
             }

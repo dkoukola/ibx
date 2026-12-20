@@ -1,0 +1,137 @@
+name: Release
+
+# Builds the Python wheels and publishes the release of a version tag.
+#   - Called by the Prepare release workflow with its new tag, or on a pushed
+#     version tag (git tag v0.9.1 && git push origin v0.9.1): builds the
+#     wheels, then publishes the GitHub Release of the tag with notes from
+#     scripts/release_notes.py and the wheels attached, marked latest.
+#   - Manual run (Actions tab -> "Run workflow"): builds the wheels and keeps
+#     them as workflow artifacts only. No release is created.
+#
+# Output: one wheel per platform and Python version: Linux x64 (manylinux
+# 2_28), macOS arm64, macOS x64 and Windows x64, for CPython 3.11 to 3.14.
+# The Linux wheels carry their own OpenSSL (vendored-openssl in Cargo.toml).
+# Wheels for each version, not one stable-ABI wheel: the stable ABI makes
+# the market data callbacks about 10% slower (measured for ibx#769).
+#
+# The actions that are not GitHub's own are pinned to a commit: they run in
+# the job that makes the files the release ships.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      tag:
+        description: 'Version tag to release (v<Cargo.toml version>)'
+        type: string
+        required: true
+
+env:
+  # Tag to release: empty on a manual run (build only).
+  TAG: ${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name || '') }}
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [linux-x64, macos-arm64, macos-x64, windows-x64]
+        python: ['3.11', '3.12', '3.13', '3.14']
+        include:
+          - os: linux-x64            # built in the manylinux container
+            runner: ubuntu-22.04
+            manylinux: '2_28'
+            features: --features python,vendored-openssl   # replaces the features of pyproject.toml
+          - os: macos-arm64
+            runner: macos-15
+            manylinux: 'off'
+          - os: macos-x64
+            runner: macos-15-intel     # the x64 macOS runner (macos-13 is retired)
+            manylinux: 'off'
+          - os: windows-x64
+            runner: windows-latest
+            manylinux: 'off'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG || github.ref }}
+
+      - name: Check the version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          if [ -n "$TAG" ] && [ "$TAG" != "v$version" ]; then
+            echo "::error::Tag $TAG does not match the Cargo.toml version $version (expected v$version)."
+            exit 1
+          fi
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1  # stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      # On Linux the build runs in the manylinux container, which does not see
+      # the Python set up above: the interpreter is named inside it.
+      - name: Build the wheel
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b  # v1.51.0
+        with:
+          maturin-version: v1.16.0
+          command: build
+          manylinux: ${{ matrix.manylinux }}
+          # Perl modules the OpenSSL build of vendored-openssl needs.
+          before-script-linux: dnf install -y perl-IPC-Cmd perl-Time-Piece
+          args: >-
+            --release --locked --out target/wheels ${{ matrix.features }}
+            --interpreter ${{ matrix.manylinux == 'off' && 'python' || format('python{0}', matrix.python) }}
+
+      - name: Show the wheel
+        run: ls -l target/wheels
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ matrix.os }}-${{ matrix.python }}
+          path: target/wheels/*.whl
+          if-no-files-found: error
+          retention-days: 7
+
+  # The wheels are in: publish the release, marked latest. A re-run for the
+  # same tag replaces the files of its release.
+  publish:
+    needs: build
+    if: inputs.tag != '' || github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+          fetch-depth: 0         # tags, for the commits since the previous one
+          fetch-tags: true
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: wheels
+          merge-multiple: true
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 scripts/release_notes.py "$TAG" > notes.md
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" wheels/*.whl --clobber
+            gh release edit "$TAG" --draft=false --latest --notes-file notes.md
+          else
+            gh release create "$TAG" wheels/*.whl --verify-tag --latest --title "$TAG" --notes-file notes.md
+          fi

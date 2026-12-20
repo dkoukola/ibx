@@ -884,6 +884,11 @@ pub struct MarketDataState {
     /// API client gives the last size and price in their steps from
     /// session level 222 (ibx#613). Written when a subscription goes out.
     last_increments: Box<[[AtomicU64; 2]; MAX_INSTRUMENTS]>,
+    /// The last price and last size precisions of the contracts whose
+    /// definition was read, by contract id, as the definition's text: the
+    /// protobuf form of the Python client's tickReqParams carries them
+    /// (ibx#725). Written when a definition is read, never on a tick.
+    precisions: Mutex<HashMap<i64, (String, String)>>,
 }
 
 /// What a client reports as tickReqParams for a subscription, from its
@@ -1005,6 +1010,7 @@ impl MarketDataState {
             tbt_errors: SeqQueue::new(&stamp),
             error_tap: ErrorTap::default(),
             last_increments: Box::new(std::array::from_fn(|_| [AtomicU64::new(0), AtomicU64::new(0)])),
+            precisions: Mutex::new(HashMap::new()),
         }
     }
 
@@ -1295,6 +1301,20 @@ impl MarketDataState {
         }
     }
 
+    /// The last price and last size precisions of a contract's definition
+    /// (ibx#725); an empty text for one it does not give.
+    #[doc(hidden)] pub fn set_precisions(&self, con_id: i64, price: Option<f64>, size: Option<f64>) {
+        if price.is_some() || size.is_some() {
+            let text = |v: Option<f64>| v.map(|v| v.to_string()).unwrap_or_default();
+            self.precisions.lock().unwrap().insert(con_id, (text(price), text(size)));
+        }
+    }
+
+    /// The precisions of a contract whose definition was read (ibx#725).
+    pub fn precisions(&self, con_id: i64) -> Option<(String, String)> {
+        self.precisions.lock().unwrap().get(&con_id).cloned()
+    }
+
     /// The size and price increments of a slot's contract (ibx#613): two
     /// loads, no lock.
     #[inline]
@@ -1349,6 +1369,10 @@ pub struct OrderState {
     /// The flags the engine dropped from an order before sending it, as
     /// `DROPPED_*` bits: the order's openOrder shows them off (ibx#607).
     dropped_flags: Mutex<HashMap<i64, u8>>,
+    /// The count of the session's answers when a report of the server
+    /// first gave each order as held: the openOrder of a report written
+    /// before shows the order as it was then.
+    held_since: Mutex<HashMap<OrderId, u64>>,
     /// The orders held with transmit off whose placeOrder's lookups have
     /// not all answered yet: the session does not know them as parents yet
     /// (ibx#718). False until the engine took the order.
@@ -1384,6 +1408,10 @@ pub struct OrderState {
     /// listings.
     book_seqs: Mutex<HashMap<OrderId, u64>>,
     book_peak: std::sync::atomic::AtomicUsize,
+    /// The lowest negative API order id a report of the session gave (0:
+    /// none): the profit taker of a scale order is numbered below it
+    /// (ibx#751).
+    lowest_child_id: std::sync::atomic::AtomicI64,
     /// The highest API order id the server's reports gave for each
     /// API client: the ids a client used in earlier sessions, as far
     /// as the server's replays show them.
@@ -1402,6 +1430,7 @@ impl OrderState {
             cancel_rejects: Mutex::new(Vec::with_capacity(16)),
             order_errors: SeqQueue::new(&stamp),
             dropped_flags: Mutex::new(HashMap::new()),
+            held_since: Mutex::new(HashMap::new()),
             held_unknown: Mutex::new(HashMap::new()),
             held_unknown_changed: Condvar::new(),
             error_tap: ErrorTap::default(),
@@ -1417,6 +1446,7 @@ impl OrderState {
             api_order_ids: Mutex::new(HashMap::new()),
             book_seqs: Mutex::new(HashMap::new()),
             book_peak: std::sync::atomic::AtomicUsize::new(0),
+            lowest_child_id: std::sync::atomic::AtomicI64::new(0),
             reported_order_ids: Mutex::new(HashMap::new()),
             execution_history: Mutex::new(None),
         }
@@ -1471,6 +1501,17 @@ impl OrderState {
     #[doc(hidden)] pub fn note_book(&self, order_id: OrderId, seq: u64, peak: usize) {
         self.book_seqs.lock().unwrap().insert(order_id, seq);
         self.book_peak.store(peak, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// A negative API order id a report gave (engine side, ibx#751).
+    #[doc(hidden)] pub fn note_child_id(&self, id: i64) {
+        self.lowest_child_id.fetch_min(id, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The lowest negative API order id the session's reports gave, 0 for
+    /// none.
+    pub fn lowest_child_id(&self) -> i64 {
+        self.lowest_child_id.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The book place of an order, and the most orders the book held.
@@ -1884,6 +1925,19 @@ impl OrderState {
         self.completed_rows.push(row);
     }
 
+    /// Note that a report gave the order as held: every order report
+    /// written from now on counts at or after it. The first time stays.
+    #[doc(hidden)] pub fn note_held(&self, order_id: OrderId) {
+        let at = self.order_reports.clock.load(Ordering::Relaxed);
+        self.held_since.lock().unwrap().entry(order_id).or_insert(at);
+    }
+
+    /// The count of the session's answers from which the order is held;
+    /// None while no report gave it as held.
+    pub fn held_since(&self, order_id: OrderId) -> Option<u64> {
+        self.held_since.lock().unwrap().get(&order_id).copied()
+    }
+
     #[doc(hidden)] pub fn push_order_info(&self, order_id: OrderId, info: RichOrderInfo) {
         let copy = self.error_tap.copy(&info);
         self.order_cache.lock().unwrap().insert(order_id, Arc::new(info));
@@ -1941,6 +1995,12 @@ pub struct ReferenceState {
     /// Exact native order terms, including tag 200 (not the API last-trade
     /// date, which may instead come from 541 or the trading schedule).
     option_order_terms: Mutex<HashMap<i64, (api::Contract, crate::engine::market_state::OptionTerms)>>,
+    /// The primary exchange and trading class the portfolio's batch lookup
+    /// gave for a contract already known from a trade report of the day:
+    /// what a position row shows (the contract cache keeps the report's).
+    position_venues: Mutex<HashMap<i64, (String, String)>>,
+    /// The local symbol of each contract whose definition was read.
+    definition_symbols: Mutex<HashMap<i64, String>>,
     /// Market names from contract details, by conId.
     market_names: Mutex<HashMap<i64, String>>,
     /// Zone of the trading hours from contract details, by conId (ibx#335).
@@ -2081,6 +2141,8 @@ impl ReferenceState {
             depth_exchanges_pending: Mutex::new(false),
             contract_cache: Mutex::new(HashMap::new()),
             option_order_terms: Mutex::new(HashMap::new()),
+            position_venues: Mutex::new(HashMap::new()),
+            definition_symbols: Mutex::new(HashMap::new()),
             market_names: Mutex::new(HashMap::new()),
             time_zone_ids: Mutex::new(HashMap::new()),
             exchange_maps: Mutex::new(Vec::new()),
@@ -2446,6 +2508,33 @@ impl ReferenceState {
     #[doc(hidden)] pub fn notify_depth_exchanges(&self) {
         *self.depth_exchanges_pending.lock().unwrap() = true;
         self.state.note();
+    }
+
+    /// The primary exchange and trading class of a position's contract as
+    /// the portfolio's batch lookup gave them (engine side).
+    #[doc(hidden)] pub fn note_position_venue(&self, con_id: i64, primary_exchange: &str, trading_class: &str) {
+        self.position_venues.lock().unwrap().insert(con_id, (primary_exchange.to_string(), trading_class.to_string()));
+    }
+
+    /// The primary exchange and trading class the portfolio's batch lookup
+    /// gave for `con_id`, when the contract cache holds another view of it.
+    pub fn position_venue(&self, con_id: i64) -> Option<(String, String)> {
+        self.position_venues.lock().unwrap().get(&con_id).cloned()
+    }
+
+    /// The local symbol a contract's definition gives (engine side).
+    #[doc(hidden)] pub fn note_definition_symbol(&self, con_id: i64, local_symbol: &str) {
+        if con_id != 0 && !local_symbol.is_empty() {
+            self.definition_symbols.lock().unwrap().insert(con_id, local_symbol.to_string());
+        }
+    }
+
+    /// The local symbol of a contract's definition, once it was read: the
+    /// one a position and an execution show, where a trade report of a
+    /// stock of another market carries another code (the reference 10.51,
+    /// paper, 13/11/2026: "BMW" for BMW on IBIS).
+    pub fn definition_local_symbol(&self, con_id: i64) -> Option<String> {
+        self.definition_symbols.lock().unwrap().get(&con_id).cloned()
     }
 
     #[doc(hidden)] pub fn cache_contract(&self, con_id: i64, contract: api::Contract) {
@@ -3053,6 +3142,9 @@ pub struct PortfolioState {
     /// The first P&L computation waits as the reference's (ibx#723); off
     /// for a replay, whose client has no clock of the recording.
     pnl_first_wait_off: AtomicBool,
+    /// The wait before the first P&L computation of a replayed recording,
+    /// in microseconds; 0 for none set.
+    pnl_first_wait_us: std::sync::atomic::AtomicU64,
     /// The positions whose quantity the server's position feed moved, in
     /// order, with a running number (ibx#707): a reqPositions row each. A
     /// fill of this session moves its position itself, so the feed's
@@ -3114,6 +3206,7 @@ impl PortfolioState {
             row_sizes: Mutex::new(HashMap::new()),
             row_size_moves: AtomicU64::new(0),
             pnl_first_wait_off: AtomicBool::new(false),
+            pnl_first_wait_us: std::sync::atomic::AtomicU64::new(0),
             feed_moves: Mutex::new(Vec::new()),
             positions: std::array::from_fn(|_| AtomicU64::new(0)),
             midnight_seeds: Mutex::new(HashMap::new()),
@@ -3254,6 +3347,20 @@ impl PortfolioState {
 
     pub fn pnl_first_wait_off(&self) -> bool {
         self.pnl_first_wait_off.load(Ordering::Acquire)
+    }
+
+    /// The wait before the first P&L computation, as the recording being
+    /// replayed has it: the replay then computes at the reference's times
+    /// (ibx#757).
+    #[doc(hidden)] pub fn set_pnl_first_wait_of_recording(&self, wait: std::time::Duration) {
+        self.pnl_first_wait_us.store(wait.as_micros() as u64, Ordering::Release);
+    }
+
+    pub fn pnl_first_wait_of_recording(&self) -> Option<std::time::Duration> {
+        match self.pnl_first_wait_us.load(Ordering::Acquire) {
+            0 => None,
+            us => Some(std::time::Duration::from_micros(us)),
+        }
     }
 
     /// The running number of the portfolio rows that moved a size.

@@ -298,6 +298,14 @@ impl HotLoop {
         self.context.scale_us_lots = on;
     }
 
+    /// The session gives US stock volumes in round lots (ibx#763): the
+    /// day, average and real-time volumes, which come in shares, are
+    /// divided by the contract's lot. Off by default: in shares, as the
+    /// reference gave them on 20/11/2026.
+    pub fn set_volume_in_lots(&mut self, on: bool) {
+        self.context.market.set_volume_lots(on);
+    }
+
     /// The logon's algo providers: an order for one of them goes through
     /// SMART with the provider as its second destination (ibx#505).
     pub fn set_algo_providers(&mut self, names: Vec<String>) {
@@ -1947,6 +1955,12 @@ impl HotLoop {
         if self.permission_change.take_due(now) {
             self.resubscribe_market_data();
         }
+        // A restart token the server refused is not presented (ibx#762).
+        if std::mem::take(&mut self.ccp.restart_token_refused)
+            && let Some(auth) = self.reconnect_auth.as_mut()
+        {
+            auth.restart_token = None;
+        }
         if let Some(list) = self.ccp.ssl_farms_update.take() {
             let old = self.reconnect_auth.as_ref().map(|a| a.ssl_farms.clone()).unwrap_or_default();
             log::info!("Unsolicited logon [oldUseSslFarmList={},useSslFarmList={}].", old, list);
@@ -2501,6 +2515,10 @@ impl HotLoop {
         use crate::engine::pacer::Queued;
         for cmd in rx.try_iter() {
             self.cmd_received += 1;
+            // When a bar request came, for its debug line (ibx#764).
+            if let Some(req_id) = hmds::bar_request_id(&cmd) {
+                self.hmds.note_asked(req_id);
+            }
             self.cmd_queue.push_back(Queued { ordinal: self.cmd_received, channel: true, cmd });
         }
 
@@ -2510,6 +2528,9 @@ impl HotLoop {
         let sender_dropped = match rx.try_recv() {
             Ok(cmd)  => {
                 self.cmd_received += 1;
+                if let Some(req_id) = hmds::bar_request_id(&cmd) {
+                    self.hmds.note_asked(req_id);
+                }
                 self.cmd_queue.push_back(Queued { ordinal: self.cmd_received, channel: true, cmd });
                 false
             }
@@ -4025,7 +4046,7 @@ impl HotLoop {
             None => return,
         };
         match rx.try_recv() {
-            Ok(Ok(CcpReconnect { conn, session_epoch, ns_secure_refused, logon })) => {
+            Ok(Ok(CcpReconnect { conn, session_epoch, ns_secure_refused, logon, session_key, restart_token })) => {
                 log::info!("CCP auto-reconnect succeeded (attempt {})", self.ccp_reconnect_attempt);
                 // Every logon reply sets the clock offset, the feature
                 // tokens and the pending accounts; a changed data
@@ -4042,6 +4063,17 @@ impl HotLoop {
                 // the server refused its encryption (ibx#423).
                 if let Some(auth) = self.reconnect_auth.as_mut() {
                     auth.ns_secure_refused = ns_secure_refused;
+                    // A reconnect that logged in again in full gives the
+                    // session its new key: the next reconnects of every link
+                    // take it, as after a first login (ibx#761).
+                    if let Some(key) = session_key {
+                        auth.session_token = key.clone();
+                        auth.session_key = key;
+                    }
+                    // A full login announced a new restart token (ibx#762).
+                    if restart_token.is_some() {
+                        auth.restart_token = restart_token;
+                    }
                 }
                 self.reconnect_ccp(conn);
                 self.ccp_reconnect_attempt = 0;
@@ -5477,6 +5509,8 @@ mod tests {
             ns_secure_refused: false,
             use_ssl: true,
             ssl_farms: String::new(),
+            second_factor: Default::default(),
+            restart_token: None,
         }
     }
 
@@ -5985,9 +6019,14 @@ mod tests {
                 shared.command_clock().take_turn();
             })
         };
-        // The client's two commands reach the queue.
-        std::thread::sleep(Duration::from_millis(20));
-        engine.poll_once();
+        // The client's two commands reach the queue (its thread may start
+        // late on a busy machine: 20 ms were not enough once, 13/11/2026).
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            std::thread::sleep(Duration::from_millis(5));
+            engine.poll_once();
+            if engine.cmd_queue.len() >= 3 || Instant::now() >= deadline { break; }
+        }
         assert_eq!(engine.cmd_queue.len(), 3, "the second request, the error, the turn");
         assert!(shared.orders.drain_order_errors().is_empty(), "the error waits for its turn");
         engine.set_pace_clock(start + ms(100));
@@ -6222,6 +6261,8 @@ mod tests {
             refused(LoginErrorKind::BadCredentials, 1, "bad"),
             refused(LoginErrorKind::IpNotAuthorized, 1, "IP address 1.2.3.4"),
             refused(LoginErrorKind::Other, 99, "other"),
+            // ibx#761: the second factor a full login asked for not given.
+            LoginError { kind: LoginErrorKind::SecondFactorNotGiven, code: None, text: "no approval".into() }.into(),
         ] {
             let text = error.to_string();
             assert_eq!(outcome(error), (false, false, true, true), "{text}");
@@ -6234,6 +6275,44 @@ mod tests {
             let text = error.to_string();
             assert_eq!(outcome(error), (true, true, false, false), "{text}");
         }
+    }
+
+    // ibx#761: a reconnect the server asked to log in again in full gives
+    // the session its new key, which the next reconnects of every link
+    // take; a reconnect on the session token keeps the cached one.
+    #[test]
+    fn a_full_login_on_reconnect_replaces_the_cached_key() {
+        use num_bigint::BigUint;
+        let reconnected = |session_key: Option<BigUint>, restart_token: Option<BigUint>| {
+            let shared = Arc::new(SharedState::new());
+            let mut engine = HotLoop::new(shared, None, None);
+            engine.running = true;
+            engine.ccp.disconnected = true;
+            engine.ccp_reconnect_attempt = 1;
+            let mut auth = reconnect_auth_with_host("cdc1.example");
+            auth.session_key = BigUint::from(7u32);
+            auth.session_token = BigUint::from(7u32);
+            auth.restart_token = Some(BigUint::from(9u32));
+            engine.set_reconnect_auth(auth);
+            let (client, _server) = crate::protocol::connection::mem_pair();
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            tx.send(Ok(CcpReconnect {
+                conn: Connection::new_mem(client), session_epoch: None, ns_secure_refused: false,
+                logon: Default::default(), session_key, restart_token,
+            })).unwrap();
+            engine.pending_ccp_reconnect = Some(rx);
+            engine.poll_ccp_reconnect();
+            assert_eq!(engine.ccp_reconnect_attempt, 0, "the reconnect succeeded");
+            let auth = engine.reconnect_auth.as_ref().unwrap();
+            (auth.session_key.clone(), auth.session_token.clone(), auth.restart_token.clone())
+        };
+        let n = |v: u32| BigUint::from(v);
+        // A full login: new key and new restart token (ibx#762).
+        assert_eq!(reconnected(Some(n(42)), Some(n(43))), (n(42), n(42), Some(n(43))));
+        // A login with the restart token: its session token, the same restart token.
+        assert_eq!(reconnected(Some(n(42)), None), (n(42), n(42), Some(n(9))));
+        // A reconnect on the session token keeps both.
+        assert_eq!(reconnected(None, None), (n(7), n(7), Some(n(9))));
     }
 
     // ibx#552: a parameters request that waits counts among the scanner
@@ -7428,6 +7507,23 @@ mod tests {
         assert!(!ccp.relogin_data_permissions(Some("3")));
     }
 
+    // ibx#762: a restart token the server refused is not presented by the
+    // next reconnects.
+    #[test]
+    fn a_refused_restart_token_is_forgotten() {
+        let shared = Arc::new(SharedState::new());
+        let mut engine = HotLoop::new(shared, None, None);
+        let mut auth = reconnect_auth_with_host("gw.example");
+        auth.restart_token = Some(num_bigint::BigUint::from(9u32));
+        engine.set_reconnect_auth(auth);
+        engine.service_logon_updates(Instant::now());
+        assert!(engine.reconnect_auth.as_ref().unwrap().restart_token.is_some());
+        engine.ccp.restart_token_refused = true;
+        engine.service_logon_updates(Instant::now());
+        assert!(engine.reconnect_auth.as_ref().unwrap().restart_token.is_none());
+        assert!(!engine.ccp.restart_token_refused);
+    }
+
     // ibx#276: a logon update whose SSL farm list goes from a list to
     // nothing closes every farm, to open them again without TLS.
     #[test]
@@ -7901,6 +7997,14 @@ mod registration_timeout_tests {
         request: crate::types::OrderRequest,
     ) -> Vec<(u32, String)> {
         engine.context.order_ids.start_at(1);
+        // Preload the hours and preset, not the option terms under test.
+        let instrument = request.instrument().unwrap();
+        let con_id = engine.context.market.con_id(instrument).unwrap();
+        let (sec_type, destination) = engine.context.market.order_routing(instrument);
+        engine.context.order_presets.insert(sec_type.clone(), None);
+        engine.context.rth_types.insert((con_id, destination), crate::engine::outside_rth::RthTypes {
+            rth: true, sec_type, ..Default::default()
+        });
         engine.context.pending_orders.push(request);
         let (connection, mut peer) = crate::test_support::Peer::pair();
         let mut connection = Some(connection);

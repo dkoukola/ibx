@@ -260,21 +260,69 @@ pub(crate) fn misc_urls_answer(payload: &[u8]) -> io::Result<MiscUrls> {
         .collect())
 }
 
+/// Token mask bit of the session token in the port type change.
+pub const TOKEN_MASK_SESSION: u64 = 2;
+/// Token mask bit of the restart token in the port type change (ibx#762).
+pub const TOKEN_MASK_RESTART: u64 = 256;
+
 /// The port type change, as the reference builds it: the
 /// connection's version (the auth start's), mode 0, then by version an
-/// empty field (27), the token mask (31; 2, the session token), the read-only flag 0
-/// (35) and the short hashes of the tokens (49; the session token's, left
+/// empty field (27), the token mask (31), the read-only flag 0
+/// (35) and the short hashes of the tokens, comma separated (49; left
 /// out when there is none). Captured `50;526;0;;2;0;{hash};` (ibx#423).
-pub fn new_comm_port(version: u32, token_hash: &str) -> String {
+/// [`announced_tokens`] gives the mask and the hashes.
+pub fn new_comm_port(version: u32, token_mask: u64, token_hashes: &str) -> String {
     let mut text = format!("{};{};0;", version, ns::NS_NEWCOMMPORTTYPE);
     if version >= 27 { text.push(';'); }
-    if version >= 31 { text.push_str("2;"); }
+    if version >= 31 { text.push_str(&token_mask.to_string()); text.push(';'); }
     if version >= 35 { text.push_str("0;"); }
-    if version >= 49 && !token_hash.is_empty() {
-        text.push_str(token_hash);
+    if version >= 49 && !token_hashes.is_empty() {
+        text.push_str(token_hashes);
         text.push(';');
     }
     text
+}
+
+/// The token mask and the short hashes a login announces in its port type
+/// change. A login with the password announces its session token, and the
+/// restart token derived from it when the server offers restart tokens: both
+/// bits of the mask and the hashes of the restart token then of the session
+/// token, as the reference does when its daily restart is on. A login made with a
+/// restart token announces only the session token of that login
+/// ([`restart_session_token`]) (ibx#762).
+pub fn announced_tokens(session_token: &BigUint, restart_token: Option<&BigUint>) -> (u64, String) {
+    match restart_token {
+        Some(restart) => (
+            TOKEN_MASK_RESTART | TOKEN_MASK_SESSION,
+            format!("{},{}", token_short_hash(restart), token_short_hash(session_token)),
+        ),
+        None => (TOKEN_MASK_SESSION, token_short_hash(session_token)),
+    }
+}
+
+/// The session token of a login made with `restart_token`: the farms log
+/// on with it and the port type change announces it (ibx#762).
+pub fn restart_session_token(restart_token: &BigUint, hw_info: &str) -> BigUint {
+    crate::auth::srp::derive_token(restart_token, hw_info, "ST")
+}
+
+/// The announce of the restart token to the server, sent on the auth link
+/// after a login with the password: both bits of the token mask, the short
+/// hashes of the session token then of the restart token. The server answers with no
+/// error text when it takes them; without this announce a later login that
+/// presents the restart token is asked the password (observed on paper,
+/// 18/11/2026) (ibx#762).
+pub fn build_restart_token_announce(session_token: &BigUint, restart_token: &BigUint, seq: u32) -> Vec<u8> {
+    let now = chrono_free_timestamp();
+    let mask = (TOKEN_MASK_RESTART | TOKEN_MASK_SESSION).to_string();
+    let hashes = format!("{},{}", token_short_hash(session_token), token_short_hash(restart_token));
+    fix_build(&[(35, "U"), (52, &now), (6040, "114"), (8030, "1"), (8207, &mask), (8483, &hashes)], seq)
+}
+
+/// The connect response offers restart tokens: its feature list (the
+/// fourth field) names them (ibx#762).
+pub fn offers_restart_tokens(connect_response_fields: &[&str]) -> bool {
+    connect_response_fields.get(4).is_some_and(|f| f.split(',').any(|x| x.trim() == "TST"))
 }
 
 /// Build auth server logon message.
@@ -296,17 +344,24 @@ pub fn new_comm_port(version: u32, token_hash: &str) -> String {
 /// `Europe/Paris`), as the reference client does; `IBX_TZ` overrides it and
 /// `UTC` is the fallback when the system zone has no IANA name.
 pub fn build_ccp_logon(hw_info: &str, encoded: &str, heartbeat: u64, seq: u32) -> Vec<u8> {
-    ccp_logon(hw_info, encoded, heartbeat, seq, "")
+    ccp_logon(hw_info, encoded, heartbeat, seq, "", false)
+}
+
+/// The auth server logon of a login with the restart token: it names the
+/// restart, as the reference's first logon after its daily restart
+/// (ibx#762).
+pub fn build_ccp_restart_logon(hw_info: &str, encoded: &str, heartbeat: u64, seq: u32) -> Vec<u8> {
+    ccp_logon(hw_info, encoded, heartbeat, seq, "", true)
 }
 
 /// Logon for a reconnect of the same server session: the fresh logon plus
 /// the session epoch of the previous logon reply, in the reference order.
 /// An empty epoch gives the fresh logon (ibx#422).
 pub fn build_ccp_reconnect_logon(hw_info: &str, encoded: &str, heartbeat: u64, seq: u32, session_epoch: &str) -> Vec<u8> {
-    ccp_logon(hw_info, encoded, heartbeat, seq, session_epoch)
+    ccp_logon(hw_info, encoded, heartbeat, seq, session_epoch, false)
 }
 
-fn ccp_logon(hw_info: &str, encoded: &str, heartbeat: u64, seq: u32, session_epoch: &str) -> Vec<u8> {
+fn ccp_logon(hw_info: &str, encoded: &str, heartbeat: u64, seq: u32, session_epoch: &str, restart: bool) -> Vec<u8> {
     let now = chrono_free_timestamp();
     let tz = machine_time_zone();
     let hb_str = heartbeat.to_string();
@@ -330,6 +385,11 @@ fn ccp_logon(hw_info: &str, encoded: &str, heartbeat: u64, seq: u32, session_epo
         (6351, &hw_field),
         (6397, "1"),
         (6947, &tz),
+    ]);
+    if restart {
+        fields.push((8322, "AutoRestart"));
+    }
+    fields.extend_from_slice(&[
         (8361, "(rolling)"),
         (8098, "0"),
     ]);
@@ -352,7 +412,7 @@ pub(crate) fn machine_time_zone() -> String {
 /// The machine zone as a zone: [`machine_time_zone`], or the system zone
 /// when that name is not known.
 pub(crate) fn machine_tz() -> jiff::tz::TimeZone {
-    jiff::tz::TimeZone::get(&machine_time_zone()).unwrap_or_else(|_| jiff::tz::TimeZone::system())
+    crate::config::time_zone(&machine_time_zone()).unwrap_or_else(|_| jiff::tz::TimeZone::system())
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -895,6 +955,40 @@ pub struct ReconnectAuth {
     /// The SSL farm list of the last logon reply or logon update
     /// (ibx#276).
     pub ssl_farms: String,
+    /// The second-factor settings of the first login, for a reconnect the
+    /// server asks to log in again in full (ibx#761).
+    pub second_factor: SecondFactorSettings,
+    /// The restart token the session announced: a reconnect the server no
+    /// longer takes with the session token presents it before asking the
+    /// password and the second factor again (ibx#762).
+    pub restart_token: Option<BigUint>,
+}
+
+/// The second-factor settings of a login ([`GatewayConfig`]), kept for the
+/// reconnects of its session (ibx#761).
+#[derive(Clone, Default)]
+pub struct SecondFactorSettings {
+    /// [`GatewayConfig::ib_key_timeout_secs`].
+    pub ib_key_timeout_secs: u64,
+    /// [`GatewayConfig::ib_key_token_sub_type`].
+    pub ib_key_token_sub_type: String,
+    /// [`GatewayConfig::code_provider`].
+    pub code_provider: Option<session::CodeProvider>,
+    /// [`GatewayConfig::restart_token_file`]: a reconnect that logged in
+    /// again with the password saves its new restart token there (ibx#762).
+    pub restart_token_file: Option<std::path::PathBuf>,
+}
+
+impl SecondFactorSettings {
+    /// The settings of `config`.
+    pub fn of(config: &GatewayConfig) -> Self {
+        Self {
+            ib_key_timeout_secs: config.ib_key_timeout_secs,
+            ib_key_token_sub_type: config.ib_key_token_sub_type.clone(),
+            code_provider: config.code_provider.clone(),
+            restart_token_file: config.restart_token_file.clone(),
+        }
+    }
 }
 
 impl ReconnectAuth {
@@ -914,6 +1008,13 @@ pub struct CcpReconnect {
     pub ns_secure_refused: bool,
     /// The values of the logon reply the reference applies (ibx#421).
     pub logon: LogonValues,
+    /// The key of the password step, when the server asked this reconnect
+    /// to log in again in full: it replaces the cached session key, as a
+    /// first login sets it (ibx#761). After a login with the restart token,
+    /// the session token of that login (ibx#762).
+    pub session_key: Option<BigUint>,
+    /// The new restart token a full login announced (ibx#762).
+    pub restart_token: Option<BigUint>,
 }
 
 /// Full gateway connection.
@@ -927,6 +1028,12 @@ pub struct Gateway {
     /// aliases (ibx#507).
     pub account_aliases: Vec<(String, String)>,
     pub session_token: BigUint,
+    /// The restart token this login announced, when the server offers
+    /// restart tokens, or the one it presented (ibx#762).
+    pub restart_token: Option<BigUint>,
+    /// The login presented the saved restart token, with no password and no
+    /// second factor (ibx#762).
+    pub restart_login: bool,
     /// Session ID surfaced to webapp REST clients as `x-ccp-session-id`.
     /// Sourced from the post-auth logon ACK, falling back to the locally generated
     /// session ID when the gateway does not echo one back.
@@ -969,6 +1076,9 @@ pub struct Gateway {
     /// The logon feature list asks for US stock sizes in round lots
     /// (ibx#287).
     pub scale_us_lots: bool,
+    /// The logon feature list asks for US stock volumes in round lots
+    /// (ibx#763).
+    pub volume_in_lots: bool,
     /// Most contracts with tick-by-tick data at once, from the logon's
     /// limits (ibx#455).
     pub tick_by_tick_limit: usize,
@@ -998,6 +1108,8 @@ pub struct Gateway {
     pub use_ssl: bool,
     /// The logon's SSL farm list (ibx#276), empty when absent.
     pub ssl_farms: String,
+    /// The second-factor settings of this login, for its reconnects (ibx#761).
+    pub second_factor: SecondFactorSettings,
     /// CCP HMAC signing key (kb[64..84]) for selective signing of XML messages.
     pub ccp_sign_key: Vec<u8>,
     /// CCP HMAC initial IV (kb[48..64]) for selective signing.
@@ -1366,10 +1478,44 @@ pub fn reconnect_ccp_session(auth: &ReconnectAuth) -> io::Result<CcpReconnect> {
 }
 
 /// [`reconnect_ccp_session`] to `host`, one of [`ccp_reconnect_hosts`].
+///
+/// The reconnect presents the session token. When the server no longer
+/// takes it (it lapses about a day after the login) and the session
+/// announced a restart token, a second connection presents the restart
+/// token, which the server takes for days after the login with the password,
+/// with no password and no second factor. Only when that one is refused
+/// too does the reconnect log in again in full (ibx#761, ibx#762).
 pub fn reconnect_ccp_via(auth: &ReconnectAuth, host: &str) -> io::Result<CcpReconnect> {
-    let token_hash = token_short_hash(&auth.session_token);
-    reconnect_ccp_attempt(auth, &token_hash, host, 0)
+    match reconnect_ccp_attempt(auth, ReconnectToken::Session, host, 0) {
+        Err(e) if e.get_ref().is_some_and(|i| i.is::<SessionTokenRefused>()) => {
+            log::info!("CCP reconnect: the session token is no longer taken, presenting the restart token");
+            reconnect_ccp_attempt(auth, ReconnectToken::Restart, host, 0)
+        }
+        r => r,
+    }
 }
+
+/// The token a reconnect presents (ibx#762).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ReconnectToken {
+    /// The session token of the last login.
+    Session,
+    /// The restart token the session announced.
+    Restart,
+}
+
+/// The server asked a reconnect that presented the session token to log in
+/// in full, and the session has a restart token to present instead.
+#[derive(Debug)]
+struct SessionTokenRefused;
+
+impl std::fmt::Display for SessionTokenRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the server no longer takes the session token")
+    }
+}
+
+impl std::error::Error for SessionTokenRefused {}
 
 /// Hosts a CCP reconnect cycles through, as the reference does (ibx#399):
 /// the primary, then its backups `{first label}-hb1` and `{first label}-hb2`
@@ -1395,7 +1541,7 @@ pub fn ccp_reconnect_host(host: &str, attempt: u32) -> String {
     hosts.swap_remove(i)
 }
 
-fn reconnect_ccp_attempt(auth: &ReconnectAuth, token_hash: &str, host: &str, depth: u32) -> io::Result<CcpReconnect> {
+fn reconnect_ccp_attempt(auth: &ReconnectAuth, kind: ReconnectToken, host: &str, depth: u32) -> io::Result<CcpReconnect> {
     if depth > 5 {
         return Err(io::Error::new(io::ErrorKind::Other, "CCP reconnect: too many redirects"));
     }
@@ -1409,12 +1555,17 @@ fn reconnect_ccp_attempt(auth: &ReconnectAuth, token_hash: &str, host: &str, dep
     let mut tls = LinkStream::connect(host, auth_port, auth.use_ssl, Duration::from_secs(TIMEOUT_SSL_AUTH), false)?;
     let mut channel = SecureChannel::new();
 
-    // CONNECT_REQUEST with SOFT_TOKEN flag + token hash (field 9)
+    // The token presented, its flag and its short hash (field 9).
+    let (token, token_flag) = match (kind, auth.restart_token.as_ref()) {
+        (ReconnectToken::Restart, Some(restart)) => (restart, session::FLAG_RESTART_TOKEN),
+        _ => (&auth.session_key, session::FLAG_SOFT_TOKEN),
+    };
+    let token_hash = &token_short_hash(if token_flag == session::FLAG_SOFT_TOKEN { &auth.session_token } else { token });
     let flags = session::FLAG_OK_TO_REDIRECT
         | session::FLAG_VERSION
         | session::FLAG_VERSION_PRESENT
         | session::FLAG_DEVICE_INFO
-        | session::FLAG_SOFT_TOKEN
+        | token_flag
         | session::FLAG_UNKNOWN_U
         | session::FLAG_UNKNOWN_19
         | session::FLAG_UNKNOWN_20
@@ -1451,82 +1602,70 @@ fn reconnect_ccp_attempt(auth: &ReconnectAuth, token_hash: &str, host: &str, dep
             // reconnect thread, and an instant re-dial chain risks the same
             // rate limiting the backoff ladder exists for.
             std::thread::sleep(Duration::from_secs(2));
-            return reconnect_ccp_attempt(auth, token_hash, &redirect_host, depth + 1);
+            return reconnect_ccp_attempt(auth, kind, &redirect_host, depth + 1);
         }
         Err(e) => return Err(e),
     };
 
     // The soft flag of the auth start selects the session-token step, as in
     // the reference; it is read only from a real auth start (ibx#353).
+    let mut new_session_key = None;
+    let mut new_restart_token = None;
+    let mut announced_session: Option<BigUint> = None;
+    // What the port type change announces: the session token, and the
+    // restart token when the session has one and was not itself opened with
+    // it, as the reference announces them (ibx#762).
+    let restart_login = auth.restart_token.as_ref()
+        .is_some_and(|r| restart_session_token(r, &auth.hw_info) == auth.session_token);
+    let (mut token_mask, mut token_hashes) = announced_tokens(
+        &auth.session_token, auth.restart_token.as_ref().filter(|_| !restart_login));
     if auth_start.soft_flag != 0 {
         // SOFT_TOKEN challenge-response (4 states)
-        do_ccp_soft_token(&mut tls, &auth.session_key)?;
-
-        // Consume AUTH_FINISH (msg_id=771) after SOFT_TOKEN PASSED
-        match session::recv_msg(&mut tls) {
-            Ok(session::RecvMsg::Xyz { state, fields, .. }) => {
-                let result = fields.iter().rev().find(|s| !s.is_empty()).map(|s| s.as_str()).unwrap_or("");
-                log::info!("CCP reconnect AUTH_FINISH: state={} result={}", state, result);
-            }
-            Ok(session::RecvMsg::Ns { msg_type, .. }) => {
-                log::info!("CCP reconnect post-auth NS type={}", msg_type);
-            }
-            Err(e) => {
-                log::warn!("CCP reconnect AUTH_FINISH recv: {}", e);
-            }
+        do_ccp_soft_token(&mut tls, token)?;
+        if token_flag == session::FLAG_RESTART_TOKEN {
+            // A login with the restart token: its session token is derived
+            // from the restart token, and the farms log on with it.
+            let key = restart_session_token(token, &auth.hw_info);
+            (token_mask, token_hashes) = announced_tokens(&key, None);
+            new_session_key = Some(key);
         }
+
+        consume_auth_finish(&mut tls, "CCP reconnect");
     } else {
-        // Server requires full SRP (soft flag 0). Re-run the SRP handshake
-        // with the credentials cached on ReconnectAuth — the same path
-        // Gateway::connect uses on first login.
-        log::info!("CCP reconnect: server requires SRP, running handshake with cached credentials");
-        do_srp(&mut tls, &auth.username, &auth.password)?;
-    }
-
-    // Post-auth: wait for NS_CONNECT_RESPONSE → NEWCOMMPORTTYPE → NS_FIX_START.
-    // Per-iteration read timeout aligned with the initial-connect path.
-    tls.tcp().set_read_timeout(Some(Duration::from_secs_f64(TIMEOUT_FIX_LOGON)))?;
-    let mut fix_ready = false;
-    for _ in 0..20 {
-        let (payload, _) = match ns::ns_recv(&mut tls) {
-            Ok(r) => r,
-            Err(e) => {
-                log::warn!("CCP reconnect post-auth recv: {}", e);
-                break;
-            }
-        };
-        let text = String::from_utf8_lossy(&payload);
-        let parts: Vec<&str> = text.split(';').collect();
-        let raw_type: u32 = parts.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
-
-        let inner = if raw_type == ns::NS_SECURE_MESSAGE {
-            let ct = B64.decode(parts.get(2).copied().unwrap_or(""))
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-            channel.decrypt(&ct)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
-        } else {
-            payload
-        };
-
-        let inner_text = String::from_utf8_lossy(&inner);
-        let inner_parts: Vec<&str> = inner_text.split(';').collect();
-        let msg_type: u32 = inner_parts.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
-
-        if msg_type == ns::NS_CONNECT_RESPONSE {
-            let newcomm = new_comm_port(auth_start.version, token_hash);
-            session::send_ns(&mut tls, &mut channel, !auth.use_ssl && !refused, newcomm.as_bytes())?;
-        } else if msg_type == ns::NS_FIX_START {
-            fix_ready = true;
-            break;
-        } else if msg_type == ns::NS_ERROR_RESPONSE || msg_type == ns::NS_SECURE_ERROR {
-            return Err(session::ns_error(msg_type, &inner_parts[2..]));
+        // The server no longer takes the session token (it lapses about a
+        // day after the login) and asks for a full login: the password step
+        // with the cached credentials, then the second factor of the account,
+        // as the first login does. Without the second factor the server of a
+        // live account never starts the session, and every attempt failed
+        // the same way (ibx#761).
+        if kind == ReconnectToken::Session && auth.restart_token.is_some() {
+            return Err(io::Error::other(SessionTokenRefused));
         }
-        // Ignore 530 keepalives and other types
+        log::info!("CCP reconnect: server requires SRP, running handshake with cached credentials");
+        let key = do_srp(&mut tls, &auth.username, &auth.password)?;
+        tls.tcp().set_read_timeout(Some(Duration::from_millis(FARM_LOGON_POLL_MS)))?;
+        let token = second_factor_after_password(&mut tls, &auth_start, auth.paper, &auth.username, &auth.second_factor)
+            .map_err(reconnect_second_factor_error)?;
+        // The port type change carries the new session's token, as on the
+        // first login, and the new restart token when the server offers
+        // them (ibx#762).
+        let session = token.clone().unwrap_or_else(|| key.clone());
+        if auth.restart_token.is_some() {
+            new_restart_token = Some(crate::auth::srp::restart_token(&session, &auth.hw_info));
+        }
+        (token_mask, token_hashes) = announced_tokens(&session, new_restart_token.as_ref());
+        announced_session = Some(session);
+        new_session_key = Some(key);
     }
+
+    // Post-auth: wait for NS_CONNECT_RESPONSE → NEWCOMMPORTTYPE → NS_FIX_START,
+    // up to the reconnect budget: the server answers a reconnect only once
+    // it has let the lost session go, often past 10 s (ibx#759).
+    tls.tcp().set_read_timeout(Some(Duration::from_secs_f64(TIMEOUT_FIX_LOGON)))?;
+    let newcomm = new_comm_port(auth_start.version, token_mask, &token_hashes);
+    let deadline = std::time::Instant::now() + Duration::from_secs_f64(TIMEOUT_RECONNECT_DATA_START);
+    reconnect_data_start(&mut tls, &mut channel, !auth.use_ssl && !refused, newcomm.as_bytes(), deadline)?;
     tls.tcp().set_read_timeout(None)?;
-    if !fix_ready {
-        return Err(io::Error::new(io::ErrorKind::Other, "CCP reconnect: no FIX_START after auth"));
-    }
 
     // Logon: a reconnect of the same session carries its epoch (ibx#422).
     let logon_msg = build_ccp_reconnect_logon(&auth.hw_info, &auth.encoded, CCP_HEARTBEAT, 1, &auth.session_epoch);
@@ -1566,12 +1705,88 @@ fn reconnect_ccp_attempt(auth: &ReconnectAuth, token_hash: &str, host: &str, dep
     }
     tls.tcp().set_read_timeout(None)?;
 
+    // After a full login, the announce of its new restart token (ibx#762).
+    let mut seq = 1; // the logon
+    if let (Some(restart), Some(key)) = (&new_restart_token, &new_session_key) {
+        seq += 1;
+        tls.write_all(&build_restart_token_announce(announced_session.as_ref().unwrap_or(key), restart, seq))?;
+        tls.flush()?;
+        log::info!("CCP reconnect: restart token announced");
+        if let Some(path) = &auth.second_factor.restart_token_file {
+            crate::auth::restart_token::SavedRestartToken {
+                username: auth.username.clone(),
+                paper: auth.paper,
+                session_id: auth.server_session_id.clone(),
+                hw_info: auth.hw_info.clone(),
+                token: restart.clone(),
+            }.save(path);
+        }
+    }
+
     let mut conn = tls.into_connection()?;
-    conn.seq = 1; // the logon
+    conn.seq = seq;
     log::info!("CCP reconnect complete (seq={})", conn.seq);
-    Ok(CcpReconnect { conn, session_epoch, ns_secure_refused: refused, logon })
+    Ok(CcpReconnect { conn, session_epoch, ns_secure_refused: refused, logon, session_key: new_session_key,
+        restart_token: new_restart_token })
 }
 
+
+/// The end of a reconnect's auth: the server's connect response is
+/// answered with `newcomm` (the port type change), then its data start
+/// ends the wait. A read that times out (`WouldBlock` on macOS, `TimedOut`
+/// elsewhere) is read again until `deadline`: the server sends nothing
+/// while it lets the lost session go, 7 to 12 s on the reference's
+/// recorded reconnects (ibx#759). An error frame, a closed socket or the
+/// deadline ends the attempt.
+fn reconnect_data_start<S: Read + Write>(
+    stream: &mut S,
+    channel: &mut SecureChannel,
+    secure: bool,
+    newcomm: &[u8],
+    deadline: std::time::Instant,
+) -> io::Result<()> {
+    loop {
+        if std::time::Instant::now() >= deadline {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "CCP reconnect: no FIX_START after auth"));
+        }
+        let (payload, _) = match ns::ns_recv(stream) {
+            Ok(r) => r,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut => {
+                log::info!("CCP reconnect: no server start yet, waiting ({})", e);
+                continue;
+            }
+            Err(e) => {
+                log::warn!("CCP reconnect post-auth recv: {}", e);
+                return Err(e);
+            }
+        };
+        let text = String::from_utf8_lossy(&payload);
+        let parts: Vec<&str> = text.split(';').collect();
+        let raw_type: u32 = parts.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+
+        let inner = if raw_type == ns::NS_SECURE_MESSAGE {
+            let ct = B64.decode(parts.get(2).copied().unwrap_or(""))
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+            channel.decrypt(&ct)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+        } else {
+            payload
+        };
+
+        let inner_text = String::from_utf8_lossy(&inner);
+        let inner_parts: Vec<&str> = inner_text.split(';').collect();
+        let msg_type: u32 = inner_parts.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+
+        if msg_type == ns::NS_CONNECT_RESPONSE {
+            session::send_ns(stream, channel, secure, newcomm)?;
+        } else if msg_type == ns::NS_FIX_START {
+            return Ok(());
+        } else if msg_type == ns::NS_ERROR_RESPONSE || msg_type == ns::NS_SECURE_ERROR {
+            return Err(session::ns_error(msg_type, inner_parts.get(2..).unwrap_or(&[])));
+        }
+        // Keepalives and other types are passed over.
+    }
+}
 
 /// Start of a login on the auth connection, then the auth start is read
 /// (ibx#423). In the reference's SSL mode (jts.ini `[Logon] UseSSL=true`,
@@ -1608,7 +1823,133 @@ fn ccp_login_start<S: Read + Write>(
     Ok((start, refused))
 }
 
+/// The second factor of a login, after its password step: none on paper or
+/// when the auth start lists none, as in the reference; a typed code from
+/// the code provider (ibx#350); or the mobile key approval (push, or
+/// challenge and response with a code provider). Gives the session token of
+/// an approved mobile key, when the server sends one. The first login and a
+/// reconnect the server asks to log in again in full both run it (ibx#761).
+/// The caller gives the stream a short read timeout: the wait checks the
+/// code provider and the deadline between reads (ibx#244).
+fn second_factor_after_password<S: Read + Write>(
+    stream: &mut S,
+    auth_start: &session::AuthStart,
+    paper: bool,
+    username: &str,
+    settings: &SecondFactorSettings,
+) -> io::Result<Option<BigUint>> {
+    // The second factor and its token sub-type come from the auth start of
+    // this session; the setting only overrides the sub-type (ibx#279).
+    let step = if paper {
+        None
+    } else {
+        let step = auth_start.second_factor_step(&settings.ib_key_token_sub_type)?;
+        if step.is_none() {
+            log::info!("Auth start lists no second factor: none required");
+        }
+        step
+    };
+    let deadline = session::ib_key_deadline(settings.ib_key_timeout_secs);
+    let token_sub_type = match step {
+        None => return Ok(None),
+        // A factor whose code the user types: a security code card, an
+        // authenticator app or passcode, a temporary code (ibx#350). The
+        // code comes from the code provider; without one the login cannot
+        // go on, and ends at once.
+        Some(session::SecondFactorStep::TypedCode(factor)) => {
+            let provider = settings.code_provider.as_ref().ok_or_else(|| io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("the second factor of this account ({}) is a typed code: give a code_provider",
+                    factor.text()),
+            ))?;
+            log::info!("Live login for {}: second factor {} via code_provider", username, factor.text());
+            session::do_typed_code_2fa(
+                stream, &factor, auth_start.version, auth_start.otp_way, deadline, provider,
+            )?;
+            return Ok(None);
+        }
+        Some(session::SecondFactorStep::MobileKey(token)) => token,
+    };
+    // No client deadline unless one is set, as in the reference: the wait
+    // ends with the server's answer or its close of the socket (ibx#208).
+    let bound = if deadline.is_some() {
+        format!("up to {}s", settings.ib_key_timeout_secs)
+    } else {
+        "until the server answers or closes (about 18 min)".to_string()
+    };
+    // The login waits here for a person: announce it so a stalled login
+    // reads as "waiting for approval" rather than a hang (ibx#203, ibx#207).
+    if settings.code_provider.is_none() {
+        log::info!(
+            "Live login for {}: waiting for second-factor approval (mobile push); the login waits {}. \
+             Use paper=true, an ib_key_timeout_secs, or a code_provider to avoid this.",
+            username, bound,
+        );
+    } else {
+        log::info!(
+            "Live login for {}: second-factor via code_provider (Challenge/Response); the login waits {} \
+             for the challenge.",
+            username, bound,
+        );
+    }
+    match session::do_ib_key_2fa(stream, &token_sub_type, deadline, settings.code_provider.as_ref())? {
+        session::IbKeyOutcome::Skipped => {
+            log::info!("2FA gate: skipped (no second factor)");
+            Ok(None)
+        }
+        session::IbKeyOutcome::Approved { approval_url, session_id, soft_token_hex } => {
+            log::info!(
+                "2FA gate: approved (session_id={}, approval_url={}, token_hex_len={})",
+                if session_id.is_empty() { "<none>" } else { &session_id },
+                if approval_url.is_empty() { "<none>" } else { &approval_url },
+                soft_token_hex.len(),
+            );
+            if soft_token_hex.is_empty() {
+                return Ok(None);
+            }
+            let token = BigUint::parse_bytes(soft_token_hex.as_bytes(), 16);
+            if token.is_none() {
+                log::warn!("2FA gate: SOFT token hex did not parse — falling back to session_key");
+            }
+            Ok(token)
+        }
+    }
+}
+
+/// The error of a reconnect's second factor that was not given (ibx#761).
+/// A refusal of the server inside the step keeps its own kind; any other
+/// failure (no code provider for a typed code, a factor ibx does not drive,
+/// an approval refused or not given in time, the server's close of the
+/// wait) ends the session: the next attempt would only ask the person again.
+fn reconnect_second_factor_error(e: io::Error) -> io::Error {
+    if session::login_error(&e).is_some() {
+        return e;
+    }
+    session::LoginError {
+        kind: session::LoginErrorKind::SecondFactorNotGiven,
+        code: None,
+        text: e.to_string(),
+    }.into()
+}
+
 /// SOFT_TOKEN challenge-response over the TLS/NS channel (for CCP reconnect).
+/// Read the auth finish (msg_id=771) that follows a passed session-token
+/// step; what comes is logged under `what`.
+fn consume_auth_finish<S: Read + Write>(stream: &mut S, what: &str) {
+    match session::recv_msg(stream) {
+        Ok(session::RecvMsg::Xyz { state, fields, .. }) => {
+            let result = fields.iter().rev().find(|s| !s.is_empty()).map(|s| s.as_str()).unwrap_or("");
+            log::info!("{} AUTH_FINISH: state={} result={}", what, state, result);
+        }
+        Ok(session::RecvMsg::Ns { msg_type, .. }) => {
+            log::info!("{} post-auth NS type={}", what, msg_type);
+        }
+        Err(e) => {
+            log::warn!("{} AUTH_FINISH recv: {}", what, e);
+        }
+    }
+}
+
 fn do_ccp_soft_token<S: Read + Write>(stream: &mut S, session_key: &BigUint) -> io::Result<()> {
     use crate::protocol::xyz;
 
@@ -1693,6 +2034,16 @@ pub struct GatewayConfig {
     /// [`session::CodeProvider`] for the contract; `None` leaves behavior
     /// unchanged (push approval).
     pub code_provider: Option<session::CodeProvider>,
+    /// File of the restart token (ibx#762). `None` (the default): nothing
+    /// is kept on disk. Set: a login with the password saves there the
+    /// restart token it announced, and a later login of the same user on
+    /// the same machine presents it instead of the password and the second
+    /// factor, as the reference does when it restarts itself each day. The
+    /// server takes it for days after the login with the password; when it
+    /// no longer does, the login asks the password and the second factor,
+    /// and saves the new token. The file is a login credential: keep it
+    /// where only its owner can read it.
+    pub restart_token_file: Option<std::path::PathBuf>,
 }
 
 impl Gateway {
@@ -1757,6 +2108,11 @@ impl Gateway {
 
         // CONNECT_REQUEST: in clear inside TLS, or after the key exchange
         // on the plain socket.
+        // A saved restart token of this user and machine is presented, with
+        // the session id it was announced in and its short hash, as the
+        // reference's login after its restart (ibx#762).
+        let saved = config.restart_token_file.as_deref().and_then(|path|
+            crate::auth::restart_token::SavedRestartToken::read(path, &config.username, config.paper, &hw_info));
         let flags = session::FLAG_OK_TO_REDIRECT
             | session::FLAG_VERSION
             | session::FLAG_VERSION_PRESENT
@@ -1764,14 +2120,15 @@ impl Gateway {
             | session::FLAG_UNKNOWN_U
             | session::FLAG_UNKNOWN_19
             | session::FLAG_UNKNOWN_20
+            | if saved.is_some() { session::FLAG_RESTART_TOKEN } else { 0 }
             | if config.paper { session::FLAG_PAPER_CONNECT } else { 0 };
         let display_name = if config.paper {
             format!("S{}", config.username)
         } else {
             config.username.clone()
         };
-        let session_id = session::get_session_id();
-        let connect_req = format!(
+        let session_id = saved.as_ref().map_or_else(session::get_session_id, |s| s.session_id.clone());
+        let mut connect_req = format!(
             "{};{};{};{};{};{};{};{};{};",
             NS_VERSION_MIN,
             ns::NS_CONNECT_REQUEST,
@@ -1783,6 +2140,11 @@ impl Gateway {
             session_id,
             encoded
         );
+        if let Some(s) = &saved {
+            connect_req.push_str(&token_short_hash(&s.token));
+            connect_req.push(';');
+            log::info!("Presenting the saved restart token (session={})", s.session_id);
+        }
 
         // Receive AUTH_START (may get a redirect instead for paper accounts).
         // When the server refuses the encryption with the permission to go
@@ -1805,107 +2167,33 @@ impl Gateway {
         // accepted key exchange (the mode without TLS, ibx#423).
         let secure = !use_ssl && !refused;
 
-        // Authentication
-        log::info!("Starting auth for {}", config.username);
-        let session_key = do_srp(&mut tls, &config.username, &config.password)?;
-        log::info!("Auth complete");
+        // Authentication: the session-token step with the saved restart
+        // token when the server takes it (its auth start asks that step),
+        // else the password and the second factor (ibx#762).
+        let restart_login = saved.filter(|_| auth_start.soft_flag != 0).map(|s| s.token);
+        let (session_key, soft_token) = match &restart_login {
+            Some(token) => {
+                log::info!("Starting auth for {} with the restart token", config.username);
+                do_ccp_soft_token(&mut tls, token)?;
+                consume_auth_finish(&mut tls, "Restart login");
+                // The session token of a login with the restart token.
+                (restart_session_token(token, &hw_info), None)
+            }
+            None => {
+                log::info!("Starting auth for {}", config.username);
+                let session_key = do_srp(&mut tls, &config.username, &config.password)?;
+                log::info!("Auth complete");
 
-        // Per-session second-factor approval gate (IBKey / seamless push).
-        // Skipped on paper logins; live logins enter a wait state if the
-        // account has a second factor configured server-side.
-        // Captures the SOFT session token from AUTH_FINISH PASSED — this is
-        // the token used for downstream farm logons (NOT the SRP session_key).
-        let mut soft_token: Option<BigUint> = None;
-        // The second factor and its token sub-type come from the auth start
-        // of this session; the config value only overrides the sub-type
-        // (ibx#279). An empty list means no second factor, as in the
-        // reference.
-        let second_factor = if config.paper {
-            None
-        } else {
-            let step = auth_start.second_factor_step(&config.ib_key_token_sub_type)?;
-            if step.is_none() {
-                log::info!("Auth start lists no second factor: none required");
-            }
-            step
-        };
-        // A factor whose code the user types: a security code card, an
-        // authenticator app or passcode, a temporary code (ibx#350). The
-        // code comes from the code provider; without one the login cannot
-        // go on, and ends at once.
-        let second_factor = match second_factor {
-            Some(session::SecondFactorStep::TypedCode(factor)) => {
-                let provider = config.code_provider.as_ref().ok_or_else(|| io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("the second factor of this account ({}) is a typed code: give a code_provider",
-                        factor.text()),
-                ))?;
-                log::info!("Live login for {}: second factor {} via code_provider", config.username, factor.text());
+                // The second factor of the account, after its password step
+                // (ibx#761: the same step as a reconnect the server asks to log in
+                // again in full). Short read timeout: the wait checks the code
+                // provider and the deadline between reads (ibx#244).
                 tls.tcp().set_read_timeout(Some(Duration::from_millis(FARM_LOGON_POLL_MS)))?;
-                session::do_typed_code_2fa(
-                    &mut tls, &factor, auth_start.version, auth_start.otp_way,
-                    session::ib_key_deadline(config.ib_key_timeout_secs), provider,
-                )?;
-                None
+                let soft_token = second_factor_after_password(
+                    &mut tls, &auth_start, config.paper, &config.username, &SecondFactorSettings::of(config))?;
+                (session_key, soft_token)
             }
-            Some(session::SecondFactorStep::MobileKey(token)) => Some(token),
-            None => None,
         };
-        if let Some(token_sub_type) = second_factor {
-            // No client deadline unless one is set, as in the reference: the
-            // wait ends with the server's answer or its close of the socket
-            // (ibx#208).
-            let deadline = session::ib_key_deadline(config.ib_key_timeout_secs);
-            let bound = if deadline.is_some() {
-                format!("up to {}s", config.ib_key_timeout_secs)
-            } else {
-                "until the server answers or closes (about 18 min)".to_string()
-            };
-            // Live logins enter a human-approval window here: connect() blocks
-            // until the second factor is approved (mobile push) or the wait
-            // ends. Announce it up front so a stalled connect() reads as
-            // "waiting for approval" rather than a hang (ibx#203 / ibx#207).
-            // Accounts with no second factor fall straight through (Skipped).
-            if config.code_provider.is_none() {
-                log::info!(
-                    "Live login for {}: waiting for second-factor approval (mobile push);                      connect() blocks {}. Use paper=true, an ib_key_timeout_secs,                      or a code_provider to avoid this.",
-                    config.username, bound,
-                );
-            } else {
-                log::info!(
-                    "Live login for {}: second-factor via code_provider (Challenge/Response);                      connect() blocks {} awaiting the challenge.",
-                    config.username, bound,
-                );
-            }
-            // Short read timeout: the wait checks the code provider and the
-            // deadline between reads (ibx#244).
-            tls.tcp().set_read_timeout(Some(Duration::from_millis(FARM_LOGON_POLL_MS)))?;
-            match session::do_ib_key_2fa(
-                &mut tls,
-                &token_sub_type,
-                deadline,
-                config.code_provider.as_ref(),
-            )? {
-                session::IbKeyOutcome::Skipped => {
-                    log::info!("2FA gate: skipped (no second factor)");
-                }
-                session::IbKeyOutcome::Approved { approval_url, session_id, soft_token_hex } => {
-                    log::info!(
-                        "2FA gate: approved (session_id={}, approval_url={}, token_hex_len={})",
-                        if session_id.is_empty() { "<none>" } else { &session_id },
-                        if approval_url.is_empty() { "<none>" } else { &approval_url },
-                        soft_token_hex.len(),
-                    );
-                    if !soft_token_hex.is_empty() {
-                        if let Some(tok) = BigUint::parse_bytes(soft_token_hex.as_bytes(), 16) {
-                            soft_token = Some(tok);
-                        } else {
-                            log::warn!("2FA gate: SOFT token hex did not parse — falling back to session_key");
-                        }
-                    }
-                }
-            }
-        }
 
         // Receive post-auth messages (encrypted via 534) and wait for the
         // data-farm start (NS_FIX_START). A transient stall here must not be
@@ -1918,6 +2206,7 @@ impl Gateway {
         let fix_deadline = std::time::Instant::now()
             + std::time::Duration::from_secs_f64(TIMEOUT_FIX_LOGON * 2.0);
         let mut fix_ready = false;
+        let mut restart_token = None;
         while std::time::Instant::now() < fix_deadline {
             let (payload, _) = match ns::ns_recv(&mut tls) {
                 Ok(r) => r,
@@ -1964,8 +2253,22 @@ impl Gateway {
                 // key, so its text is not logged (ibx#283).
                 log::info!("Post-auth: connect response received");
                 // Send port type change (required before data start)
-                let newcomm = new_comm_port(auth_start.version,
-                    &token_short_hash(soft_token.as_ref().unwrap_or(&session_key)));
+                // The restart token, when the server offers them: a later
+                // login of this machine presents it instead of the password
+                // and the second factor (ibx#762).
+                // A login with the restart token keeps it and announces only
+                // its session token, as the reference after its restart.
+                let token = soft_token.as_ref().unwrap_or(&session_key);
+                let (mask, hashes) = if let Some(restart) = &restart_login {
+                    restart_token = Some(restart.clone());
+                    announced_tokens(token, None)
+                } else {
+                    if offers_restart_tokens(&inner_parts) {
+                        restart_token = Some(crate::auth::srp::restart_token(token, &hw_info));
+                    }
+                    announced_tokens(token, restart_token.as_ref())
+                };
+                let newcomm = new_comm_port(auth_start.version, mask, &hashes);
                 session::send_ns(&mut tls, &mut channel, secure, newcomm.as_bytes())?;
                 log::info!("Port type change sent");
             } else if msg_type == ns::NS_FIX_START {
@@ -1991,7 +2294,11 @@ impl Gateway {
         }
 
         // --- Phase 2: Auth server logon (over TLS) ---
-        let logon_msg = build_ccp_logon(&hw_info, &encoded, CCP_HEARTBEAT, 1);
+        let logon_msg = if restart_login.is_some() {
+            build_ccp_restart_logon(&hw_info, &encoded, CCP_HEARTBEAT, 1)
+        } else {
+            build_ccp_logon(&hw_info, &encoded, CCP_HEARTBEAT, 1)
+        };
         log::info!("Sending auth logon ({} bytes)", logon_msg.len());
         tls.write_all(&logon_msg)?;
         tls.flush()?;
@@ -2023,6 +2330,7 @@ impl Gateway {
         let mut raw_smart_combo_con_ids = String::new();
         let mut raw_algo_providers = String::new();
         let mut scale_us_lots = false;
+        let mut volume_in_lots = false;
         let mut user_book = false;
         // Tick-by-tick limit fields, first value seen (ibx#455).
         let mut tbt_limit_fields: [Option<String>; 4] = Default::default();
@@ -2200,6 +2508,7 @@ impl Gateway {
             }
             if let Some(v) = fields.get(&6542) {
                 scale_us_lots |= features_scale_us_lots(v);
+                volume_in_lots |= features_have(v, "VOLINLOTS");
                 tick_by_tick_off |= features_have(v, "NOTICKBYTICK");
                 price_mgmt |= features_have(v, "PRICEMGMT");
                 mifid2 |= features_have(v, "MIFID2");
@@ -2488,6 +2797,14 @@ impl Gateway {
             ccp_seq,
         );
         tls.write_all(&core_msg)?;
+        // The announce of the restart token, after a login with the
+        // password (ibx#762).
+        if let Some(restart) = restart_token.as_ref().filter(|_| restart_login.is_none()) {
+            ccp_seq += 1;
+            tls.write_all(&build_restart_token_announce(
+                soft_token.as_ref().unwrap_or(&session_key), restart, ccp_seq))?;
+            log::info!("Restart token announced");
+        }
         tls.flush()?;
         log::info!(
             "CCP post-burst grace messages sent (AR+H+PLR+DR+74), seq now {}",
@@ -2589,6 +2906,8 @@ impl Gateway {
             managed_accounts,
             account_aliases,
             session_token: session_key,
+            restart_token,
+            restart_login: restart_login.is_some(),
             server_session_id,
             settings_object_key,
             heartbeat_interval,
@@ -2609,6 +2928,7 @@ impl Gateway {
             account_config,
             algo_definitions,
             scale_us_lots,
+            volume_in_lots,
             tick_by_tick_limit: tick_by_tick_limit(&tbt_limit_fields),
             depth_limit: depth_limit(&depth_limit_fields),
             user_book,
@@ -2635,11 +2955,23 @@ impl Gateway {
             ns_secure_refused: refused,
             use_ssl,
             ssl_farms,
+            second_factor: SecondFactorSettings::of(config),
             logon,
             version_cutoff,
             version_cutoff_date,
             max_backfill_years,
         };
+        // The restart token saved for the next program of this machine
+        // (ibx#762).
+        if let (Some(path), Some(token)) = (&config.restart_token_file, &gw.restart_token) {
+            crate::auth::restart_token::SavedRestartToken {
+                username: config.username.clone(),
+                paper: config.paper,
+                session_id: gw.server_session_id.clone(),
+                hw_info: gw.hw_info.clone(),
+                token: token.clone(),
+            }.save(path);
+        }
         Ok((gw, farm_conn, ccp_conn, hmds_conn))
     }
 
@@ -2773,6 +3105,8 @@ impl Gateway {
             ns_secure_refused: self.ns_secure_refused,
             use_ssl: self.use_ssl,
             ssl_farms: self.ssl_farms.clone(),
+            second_factor: self.second_factor.clone(),
+            restart_token: self.restart_token.clone(),
         };
         if let Some(tx) = event_tx.as_ref() {
             let _ = tx.send(Event::GatewayLogon {
@@ -2795,6 +3129,7 @@ impl Gateway {
         let tx = hot_loop.control_channel();
         hot_loop.set_account_id(self.account_id.clone());
         hot_loop.set_scale_us_lots(self.scale_us_lots);
+        hot_loop.set_volume_in_lots(self.volume_in_lots);
         hot_loop.set_algo_providers(crate::bridge::algo_provider_names(&self.raw_algo_providers));
         hot_loop.set_price_mgmt(self.price_mgmt, self.price_mgmt_exclusions.as_deref());
         // MiFID on the session (ibx#500): MIFID2 on a session that is not a
@@ -3121,6 +3456,145 @@ mod tests {
     impl Write for AuthWire {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> { self.output.extend_from_slice(buf); Ok(buf.len()) }
         fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    }
+
+    /// An auth connection whose reads time out `stalls` times (with
+    /// `kind`) before its frames come, as a server that waits before it
+    /// answers a reconnect (ibx#759).
+    struct StalledWire {
+        wire: AuthWire,
+        stalls: usize,
+        kind: io::ErrorKind,
+    }
+
+    impl Read for StalledWire {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.stalls > 0 {
+                self.stalls -= 1;
+                return Err(io::Error::new(self.kind, "Resource temporarily unavailable"));
+            }
+            self.wire.read(buf)
+        }
+    }
+
+    impl Write for StalledWire {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> { self.wire.write(buf) }
+        fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    }
+
+    fn far() -> std::time::Instant { std::time::Instant::now() + Duration::from_secs(60) }
+
+    // ibx#759: the server sends nothing for a while after a reconnect's
+    // auth (12 s on a recorded reconnect of the reference). Reads that time
+    // out, as WouldBlock (macOS) or TimedOut (Windows, Linux), are read
+    // again; the connect response is answered and the data start ends the
+    // wait.
+    #[test]
+    fn reconnect_waits_through_timed_out_reads_for_the_data_start() {
+        for kind in [io::ErrorKind::WouldBlock, io::ErrorKind::TimedOut] {
+            let mut wire = StalledWire {
+                wire: AuthWire::new(&["50;530;", "50;523;", "50;525;"]),
+                stalls: 3,
+                kind,
+            };
+            reconnect_data_start(&mut wire, &mut SecureChannel::new(), false, b"50;526;0;", far()).unwrap();
+            assert_eq!(wire.wire.sent(), vec!["50;526;0;".to_string()], "{:?}", kind);
+            assert_eq!(wire.stalls, 0);
+        }
+    }
+
+    // ibx#759: past the deadline the attempt ends, so the next one starts.
+    #[test]
+    fn reconnect_data_start_ends_at_its_deadline() {
+        let mut wire = StalledWire { wire: AuthWire::new(&[]), stalls: usize::MAX, kind: io::ErrorKind::WouldBlock };
+        let err = reconnect_data_start(&mut wire, &mut SecureChannel::new(), false, b"50;526;0;",
+            std::time::Instant::now()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(wire.wire.sent().is_empty());
+    }
+
+    // ibx#759: a closed socket or an error frame ends the attempt at once.
+    #[test]
+    fn reconnect_data_start_ends_on_close_or_error_frame() {
+        let mut wire = AuthWire::new(&["50;523;"]);
+        let err = reconnect_data_start(&mut wire, &mut SecureChannel::new(), false, b"50;526;0;", far()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(wire.sent(), vec!["50;526;0;".to_string()]);
+
+        let mut wire = AuthWire::new(&["50;519;refused;"]);
+        assert!(reconnect_data_start(&mut wire, &mut SecureChannel::new(), false, b"50;526;0;", far()).is_err());
+        assert!(wire.sent().is_empty());
+    }
+
+    /// An auth start of a live login listing `factors`.
+    fn live_start(factors: &str) -> session::AuthStart {
+        session::AuthStart::parse(
+            format!("50;520;1;1;{};0;1234567890123;1;1234567890123456789;OTPWAY;;", factors).as_bytes(),
+        ).unwrap()
+    }
+
+    /// An auth connection that reads the binary `frames` in order.
+    fn xyz_wire(frames: &[Vec<u8>]) -> AuthWire {
+        let input = frames.iter().flat_map(|f| crate::protocol::xyz::xyz_wrap(f)).collect();
+        AuthWire { input: io::Cursor::new(input), output: Vec::new() }
+    }
+
+    // ibx#761: a paper login, and a live login whose auth start lists no
+    // second factor, have no second-factor step: nothing is sent.
+    #[test]
+    fn a_login_without_a_second_factor_sends_nothing_after_its_password_step() {
+        for (start, paper) in [(live_start("5.2a"), true), (live_start(""), false)] {
+            let mut wire = AuthWire::new(&[]);
+            let token = second_factor_after_password(&mut wire, &start, paper, "u", &SecondFactorSettings::default());
+            assert_eq!(token.unwrap(), None);
+            assert!(wire.output.is_empty());
+        }
+    }
+
+    // ibx#761: the mobile key of a live account is asked after the password
+    // step, with the sub-type of its auth start; the approval ends the step
+    // and gives the session token when the server sends one.
+    #[test]
+    fn the_mobile_key_is_asked_after_the_password_step() {
+        use crate::protocol::xyz;
+        let challenge = xyz::xyz_build(xyz::XYZ_MSG_SWCR_TOKEN, 2, "u", &["", "580 820", "https://www.example.com/s"]);
+        let token_hex = "e7429fde5b4c26f81fff956be6749908a8653558";
+        for (finish, expected) in [
+            (xyz::xyz_build(xyz::XYZ_MSG_TOKEN_AUTH, 5, "u", &["PASSED"]), None),
+            (xyz::xyz_build(xyz::XYZ_MSG_TOKEN_AUTH, 5, "u", &[token_hex, "PASSED"]),
+                BigUint::parse_bytes(token_hex.as_bytes(), 16)),
+        ] {
+            let mut wire = xyz_wire(&[challenge.clone(), finish]);
+            let token = second_factor_after_password(&mut wire, &live_start("5.2a"), false, "u", &SecondFactorSettings::default());
+            assert_eq!(token.unwrap(), expected);
+            assert!(wire.output.windows(2).any(|w| w == b"2a"), "the mobile key's first message carries its sub-type");
+        }
+    }
+
+    // ibx#761: a reconnect whose second factor is not given ends the
+    // session (no provider for a typed code, the server's close of the
+    // approval wait); a refusal of the server keeps its own kind.
+    #[test]
+    fn a_reconnect_second_factor_not_given_ends_the_session() {
+        let not_given = |e: io::Error| {
+            let e = reconnect_second_factor_error(e);
+            let login = session::login_error(&e).expect("a login error").clone();
+            (login.kind, login.kind.is_retryable())
+        };
+        let mut wire = AuthWire::new(&[]);
+        let typed = second_factor_after_password(&mut wire, &live_start("4.1"), false, "u", &SecondFactorSettings::default());
+        assert_eq!(not_given(typed.unwrap_err()), (session::LoginErrorKind::SecondFactorNotGiven, false));
+        assert!(wire.output.is_empty(), "nothing is sent without a code");
+
+        let challenge = crate::protocol::xyz::xyz_build(crate::protocol::xyz::XYZ_MSG_SWCR_TOKEN, 2, "u", &["", "1", "x"]);
+        let mut wire = xyz_wire(&[challenge]);
+        let closed = second_factor_after_password(&mut wire, &live_start("5.2a"), false, "u", &SecondFactorSettings::default());
+        assert_eq!(not_given(closed.unwrap_err()), (session::LoginErrorKind::SecondFactorNotGiven, false));
+
+        let site_down: io::Error = session::LoginError {
+            kind: session::LoginErrorKind::SiteDown, code: Some(4), text: "down".into(),
+        }.into();
+        assert_eq!(not_given(site_down), (session::LoginErrorKind::SiteDown, true));
     }
 
     /// The connect request of the reference's login of 02/10/2026, masked.
@@ -3625,16 +4099,59 @@ mod tests {
         assert!(!misc_urls_wanted(Some("cdc1.example"), "cdc1.example", true));
     }
 
+    // ibx#762: the tokens a login announces. A login with the password
+    // announces the restart token then the session token, both bits; a
+    // login with the restart token announces its session token alone.
+    #[test]
+    fn announced_tokens_by_kind_of_login() {
+        let k = BigUint::from(123_456_789u64);
+        let hw = "0a1b2c3d|00:11:22:33:44:55";
+        let restart = crate::auth::srp::restart_token(&k, hw);
+        assert_eq!(announced_tokens(&k, None), (2, token_short_hash(&k)));
+        assert_eq!(announced_tokens(&k, Some(&restart)),
+            (258, format!("{},{}", token_short_hash(&restart), token_short_hash(&k))));
+        assert_eq!(new_comm_port(50, 258, "a1,b2"), "50;526;0;;258;0;a1,b2;");
+        let session = restart_session_token(&restart, hw);
+        assert_ne!(session, restart);
+        assert_eq!(session, crate::auth::srp::derive_token(&restart, hw, "ST"));
+    }
+
+    // ibx#762: the announce of the restart token, as the paper server took
+    // it on 18/11/2026 (answer with no error text).
+    #[test]
+    fn restart_token_announce_message() {
+        let k = BigUint::from(123_456_789u64);
+        let restart = BigUint::from(987_654_321u64);
+        let fields = fix_parse(&build_restart_token_announce(&k, &restart, 7));
+        assert_eq!(fields[&35], "U");
+        assert_eq!(fields[&34].parse::<u32>().unwrap(), 7);
+        assert!(fields.contains_key(&52), "the server refuses a message without its time");
+        assert_eq!(fields[&6040], "114");
+        assert_eq!(fields[&8030], "1");
+        assert_eq!(fields[&8207], "258");
+        assert_eq!(fields[&8483], format!("{},{}", token_short_hash(&k), token_short_hash(&restart)));
+    }
+
+    // ibx#762: the connect response's feature list offers restart tokens
+    // (as recorded).
+    #[test]
+    fn restart_tokens_offered_by_the_connect_response() {
+        assert!(offers_restart_tokens(&["50", "523", "h:4000", "0", "TST,ONELOGON", ""]));
+        assert!(offers_restart_tokens(&["50", "523", "h:4000", "0", "TST"]));
+        assert!(!offers_restart_tokens(&["50", "523", "h:4000", "0", "ONELOGON"]));
+        assert!(!offers_restart_tokens(&["50", "523", "h:4000", "0"]));
+    }
+
     // ibx#423: the port type change as the reference sent it on its
     // logins of 30/09 and 02/10/2026; older versions have fewer fields.
     #[test]
     fn port_type_change_carries_the_token_hash() {
-        assert_eq!(new_comm_port(50, "f22e2dc4"), "50;526;0;;2;0;f22e2dc4;");
-        assert_eq!(new_comm_port(50, "287b51"), "50;526;0;;2;0;287b51;");
-        assert_eq!(new_comm_port(50, ""), "50;526;0;;2;0;");
-        assert_eq!(new_comm_port(38, "f22e2dc4"), "38;526;0;;2;0;");
-        assert_eq!(new_comm_port(32, "f22e2dc4"), "32;526;0;;2;");
-        assert_eq!(new_comm_port(26, "f22e2dc4"), "26;526;0;");
+        assert_eq!(new_comm_port(50, 2, "f22e2dc4"), "50;526;0;;2;0;f22e2dc4;");
+        assert_eq!(new_comm_port(50, 2, "287b51"), "50;526;0;;2;0;287b51;");
+        assert_eq!(new_comm_port(50, 2, ""), "50;526;0;;2;0;");
+        assert_eq!(new_comm_port(38, 2, "f22e2dc4"), "38;526;0;;2;0;");
+        assert_eq!(new_comm_port(32, 2, "f22e2dc4"), "32;526;0;;2;");
+        assert_eq!(new_comm_port(26, 2, "f22e2dc4"), "26;526;0;");
     }
 
     #[test]
@@ -3968,6 +4485,7 @@ mod tests {
             ib_key_timeout_secs: session::IB_KEY_DEFAULT_TIMEOUT_SECS,
             ib_key_token_sub_type: session::IB_KEY_DEFAULT_TOKEN_SUB_TYPE.into(),
             code_provider: None,
+            restart_token_file: None,
         };
         assert_eq!(config.username, "user");
         assert!(config.paper);

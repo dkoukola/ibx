@@ -254,9 +254,14 @@ fn pnl_rows(shared: &SharedState, single_con_ids: &HashSet<i64>, priced_before: 
         let qty_midnight = seed.map_or(0, |s| s.qty_midnight_fixed) as f64 / QTY_SCALE_F;
         // A contract's multiplier and its currency's rate (ibx#715): the
         // price is per unit and in the contract's currency, the average
-        // cost per contract; the row is in the account's currency. No
-        // rate known for a currency the account lists without one: no
-        // price, rather than a value in the wrong currency.
+        // cost per contract. The row is in the contract's currency, as a
+        // single request gives it; the account's P&L counts it at the
+        // account's rate (the reference 10.51, paper, 13/11/2026, one BMW
+        // on IBIS held: its single answer in EUR, -14.92 a day, -3.00
+        // unrealized, 57.82 of value; the account's values the sum of the
+        // other rows plus those times 1.1035). No rate known for a
+        // currency the account lists without one: no price, rather than a
+        // sum in the wrong currency.
         let units = shared.portfolio.valuation(con_id, &shared.reference);
         let mult = units.map(PositionValuation::multiplier).or_else(|| pi.and_then(|p| {
             if p.sec_type.eq_ignore_ascii_case("CASH") {
@@ -270,9 +275,9 @@ fn pnl_rows(shared: &SharedState, single_con_ids: &HashSet<i64>, priced_before: 
         let fx = pi.map_or(Some(1.0), |p| rate_of(&rates, &p.currency));
         let price = prices.get(&con_id).copied().filter(|&p| p.is_finite() && p != f64::MAX)
             .or_else(|| pi.map(|p| p.market_price).filter(|&p| p != 0).map(|p| p as f64 / PRICE_SCALE_F))
-            .and_then(|p| mult.zip(fx).map(|(m, f)| p * m * f));
+            .and_then(|p| mult.zip(fx).map(|(m, _)| p * m));
         let fx = fx.unwrap_or(1.0);
-        let money = money_traded_today(seed, money_since.get(&con_id).copied(), qty, avg_cost, units).map(|m| m * fx);
+        let money = money_traded_today(seed, money_since.get(&con_id).copied(), qty, avg_cost, units);
         let seed_only = pi.is_none();
         let daily = match (price, qty_midnight != 0.0, money) {
             (_, _, None) => PnlValue::Unset,
@@ -283,7 +288,7 @@ fn pnl_rows(shared: &SharedState, single_con_ids: &HashSet<i64>, priced_before: 
             // have (a Sunday): not valid, with its 2150 (ibx#737; the
             // reference 10.51 at level 225, paper, 18/10/2026).
             (Some(p), true, Some(money)) => match midnight.get(&con_id).zip(mult) {
-                Some((&m, mult)) if m.is_finite() && m != f64::MAX => PnlValue::Valid(qty * p - qty_midnight * m * mult * fx + money),
+                Some((&m, mult)) if m.is_finite() && m != f64::MAX => PnlValue::Valid(qty * p - qty_midnight * m * mult + money),
                 _ => PnlValue::Invalid,
             },
             (Some(p), false, Some(money)) => PnlValue::Valid(qty * p + money),
@@ -293,7 +298,7 @@ fn pnl_rows(shared: &SharedState, single_con_ids: &HashSet<i64>, priced_before: 
             _ if matches!(units, Some(PositionValuation::Option(_))) => PnlValue::Unset,
             None => PnlValue::Unset,
             Some(_) if avg_cost == f64::MAX || !avg_cost.is_finite() || (qty != 0.0 && avg_cost == 0.0) => PnlValue::Unset,
-            Some(p) => match qty * p - cost_basis(qty_fixed, avg_cost) * fx {
+            Some(p) => match qty * p - cost_basis(qty_fixed, avg_cost) {
                 0.0 => PnlValue::Invalid,
                 u => PnlValue::Valid(u),
             },
@@ -301,11 +306,11 @@ fn pnl_rows(shared: &SharedState, single_con_ids: &HashSet<i64>, priced_before: 
         let realized = match seed.map_or(0.0, |s| s.realized_pnl) + realized_since.get(&con_id).copied().unwrap_or(0.0) {
             0.0 => PnlValue::Unset,
             v if v == f64::MAX || !v.is_finite() => PnlValue::Invalid,
-            v => PnlValue::Valid(v * fx),
+            v => PnlValue::Valid(v),
         };
         let value = if seed_only { PnlValue::Unset } else { price.map_or(PnlValue::Unset, |p| PnlValue::Valid(qty * p)) };
         let in_totals = !seed_only || listed.contains(&con_id) || priced(&con_id);
-        PnlRow { con_id, qty_fixed, daily, unrealized, realized, value, in_totals }
+        PnlRow { con_id, qty_fixed, daily, unrealized, realized, value, in_totals, fx }
     }).collect()
 }
 
@@ -424,6 +429,11 @@ pub struct PnlQuotes {
     /// The last computation each kind of request looked at.
     seen_total: u64,
     seen_single: u64,
+    /// All rows of the second computation, held while the account requests
+    /// are given its first row alone (ibx#746).
+    second_rows: Option<Vec<PnlRow>>,
+    /// The first computation on the grid after the first value was made.
+    second_done: bool,
 }
 
 impl PnlQuotes {
@@ -467,6 +477,9 @@ pub struct PnlRow {
     /// Counted in the account's P&L (ibx#737): not a contract only the
     /// seeds carry, asked by a single request alone.
     pub in_totals: bool,
+    /// The account's rate of the row's currency: its values are in that
+    /// currency, the account's P&L counts them times this (ibx#715).
+    pub fx: f64,
 }
 
 /// The P&L is computed at most once in this time (ibx#511; the reference's
@@ -690,7 +703,7 @@ pub fn connection_time_now() -> String {
 pub fn shown_start_time(good_after_time: &str, zone: Option<&str>) -> Option<String> {
     let zone = zone?;
     let secs = crate::config::good_after_secs(good_after_time)?;
-    let tz = jiff::tz::TimeZone::get(crate::config::canonical_zone(zone)).ok()?;
+    let tz = crate::config::time_zone(crate::config::canonical_zone(zone)).ok()?;
     let at = jiff::Timestamp::from_second(secs).ok()?.to_zoned(tz);
     Some(connection_time(&at, zone))
 }
@@ -1366,10 +1379,26 @@ pub fn format_exec_time(unix_secs: i64) -> String {
     let Ok(ts) = jiff::Timestamp::from_second(unix_secs) else {
         return String::new();
     };
-    match jiff::tz::TimeZone::get("US/Eastern") {
+    match crate::config::time_zone("US/Eastern") {
         Ok(tz) => format!("{} US/Eastern", ts.to_zoned(tz).strftime("%Y%m%d %H:%M:%S")),
         Err(_) => format!("{} UTC", ts.to_zoned(jiff::tz::TimeZone::UTC).strftime("%Y%m%d %H:%M:%S")),
     }
+}
+
+/// An execution time written in US/Eastern (`format_exec_time`), in the
+/// zone of its contract: the reference writes the time of an execution and
+/// of a finished order in the zone of the contract's trading hours (10.51,
+/// paper, 13/11/2026: "20261113 15:41:53 MET" for BMW on IBIS, US/Eastern
+/// for AAPL). None when the zone is US/Eastern or cannot be read.
+pub fn exec_time_rezoned(text: &str, zone: &str) -> Option<String> {
+    if zone.is_empty() || zone == "US/Eastern" {
+        return None;
+    }
+    let civil = jiff::civil::DateTime::strptime("%Y%m%d %H:%M:%S", text.strip_suffix(" US/Eastern")?).ok()?;
+    let eastern = crate::config::time_zone("US/Eastern").ok()?;
+    let at = civil.to_zoned(eastern).ok()?.timestamp();
+    let tz = crate::config::time_zone(zone).ok()?;
+    Some(format!("{} {}", at.to_zoned(tz).strftime("%Y%m%d %H:%M:%S"), zone))
 }
 
 /// A stored execution and its commission report for `req_executions` replay.
@@ -1732,8 +1761,17 @@ pub struct ClientCore {
     /// Account updates were asked in this session (ibx#752).
     account_updates_asked: AtomicBool,
     /// The API order id of the next profit taker of a scale order, the
-    /// reference's own child order: negative, from -2 down (ibx#751).
+    /// reference's own child order: negative, from -2 down (ibx#751). The
+    /// reference goes on from its last one across its processes and days
+    /// (paper: -2 to -6 on 18/10/2026, -7 then -8 in two processes on
+    /// 12/11/2026); ibx, which keeps nothing between sessions, goes below
+    /// the lowest one the server's reports of the session gave, since the
+    /// server refuses an id whose order of the day traded ("Duplicate ID").
     next_scale_child: std::sync::atomic::AtomicI64,
+    /// The scale orders whose profit taker the server refused: their later
+    /// openOrders show no profit offset (ibx#751; the reference 10.51,
+    /// paper, 18/10/2026: a randomized scale order without auto-reset).
+    scale_profit_refused: Mutex<HashSet<OrderId>>,
     /// The exchange each conId's slot was registered with, and the slots
     /// of orders by conId on another exchange (ibx#743).
     slot_exchanges: Mutex<HashMap<InstrumentId, String>>,
@@ -1779,6 +1817,10 @@ pub struct ClientCore {
     /// The configuration reqConfig gives and updateConfig changes
     /// (ibx#610, ibx#612).
     pub config: Mutex<session_config::SessionConfig>,
+    /// The session's time zone setting (0 the contract's zone, 1 UTC, 2
+    /// the machine's zone) and its rounding of account values (ibx#747).
+    times_shown: std::sync::atomic::AtomicU8,
+    account_values_rounded: AtomicBool,
     /// The last request parameters of each instrument (minimum tick, BBO
     /// exchange, snapshot permissions): a request that joins gets them at
     /// once (ibx#444).
@@ -1924,6 +1966,9 @@ pub struct ClientCore {
     /// Ids of tracked orders placed again under the same id (a modify):
     /// their openOrder shows no derived trail stop price (ibx#521).
     pub modified_orders: Mutex<HashSet<OrderId>>,
+    /// The trail stop price each market-if-touched order was first shown
+    /// with: it stays after a modify.
+    pub touched_stops: Mutex<HashMap<OrderId, f64>>,
     /// The order as it was before a modify placed while it was not
     /// answered yet: put back when the engine answers 103, the order not
     /// sent yet (ibx#688).
@@ -2244,7 +2289,48 @@ impl ClientCore {
         if let Some(refusal) = update_config_refusal(level, request, logon_features) {
             return Err(refusal);
         }
-        Ok(self.config.lock().unwrap().update(request))
+        let mut config = self.config.lock().unwrap();
+        let answer = config.update(request);
+        // The settings ibx acts on (ibx#747), read without the lock where
+        // the answers are given.
+        let shown = match config.time_zone_shown() {
+            session_config::TimeZoneShown::Instrument => 0,
+            session_config::TimeZoneShown::Utc => 1,
+            session_config::TimeZoneShown::Operator => 2,
+        };
+        self.times_shown.store(shown, Ordering::Relaxed);
+        self.account_values_rounded.store(config.rounds_account_values(), Ordering::Relaxed);
+        Ok(answer)
+    }
+
+    /// `time` as the session's time zone setting writes it (ibx#747): kept
+    /// with the default setting, the zone of the contract. `z` for an
+    /// execution's time.
+    pub fn time_as_set(&self, time: &mut String, z: bool) {
+        let shown = match self.times_shown.load(Ordering::Relaxed) {
+            0 => return,
+            1 => session_config::TimeZoneShown::Utc,
+            _ => session_config::TimeZoneShown::Operator,
+        };
+        if let Some(text) = session_config::time_shown(time, shown, z, &crate::gateway::machine_time_zone()) {
+            *time = text;
+        }
+    }
+
+    /// Whether the times are written as the default setting writes them.
+    pub fn times_as_placed(&self) -> bool {
+        self.times_shown.load(Ordering::Relaxed) == 0
+    }
+
+    /// An account value as the session's rounding setting gives it
+    /// (ibx#747): the value itself with the default setting.
+    pub fn account_value_as_set<'a>(&self, value: &'a str) -> std::borrow::Cow<'a, str> {
+        if self.account_values_rounded.load(Ordering::Relaxed)
+            && let Some(rounded) = session_config::account_value_rounded(value)
+        {
+            return std::borrow::Cow::Owned(rounded);
+        }
+        std::borrow::Cow::Borrowed(value)
     }
 }
 
@@ -2396,7 +2482,16 @@ fn display_group_refusal(class: &str, cause: String) -> String {
 
 /// The reference's other names for order types ibx supports, and the name
 /// ibx uses (ibx#469, from the reference's order-type map).
-const ORDER_TYPE_ALIASES: [(&str, &str); 15] = [
+const ORDER_TYPE_ALIASES: [(&str, &str); 24] = [
+    ("VOLAT", "VOL"),
+    ("VOLATILITY", "VOL"),
+    ("PPV", "PEG PRM VOL"),
+    ("PEGPRIMVOL", "PEG PRM VOL"),
+    ("PDV", "PEG MID VOL"),
+    ("PEGMIDVOL", "PEG MID VOL"),
+    ("PMV", "PEG MKT VOL"),
+    ("PEGMKTVOL", "PEG MKT VOL"),
+    ("PEGSURFVOL", "PEG SURF VOL"),
     ("LIMIT", "LMT"),
     ("MARKET", "MKT"),
     ("STOP", "STP"),
@@ -2415,19 +2510,20 @@ const ORDER_TYPE_ALIASES: [(&str, &str); 15] = [
 ];
 
 /// The order types ibx sends, under the names ibx uses.
-const ORDER_TYPES_SENT: [&str; 33] = [
+const ORDER_TYPES_SENT: [&str; 37] = [
     "MKT", "LMT", "STP", "STP LMT", "TRAIL", "TRAIL LIMIT", "MOC", "LOC", "MIT", "LIT", "MTL", "MKT PRT", "STP PRT",
     "REL", "PEG MKT", "PEG MID", "PEG MIDPT", "MIDPX", "MIDPRICE", "SNAP MKT", "SNAP MID", "SNAP MIDPT",
     "SNAP PRIM", "BOX TOP", "PEG BENCH", "TRAIL MIT", "TRAIL LIT", "PEG BEST", "RPI", "PASSV REL", "VOL", "PEG STK",
-    "QUOTE",
+    "QUOTE", "PEG PRM VOL", "PEG MID VOL", "PEG MKT VOL", "PEG SURF VOL",
 ];
 
 /// Order types of the API's documentation that ibx does not send: placed,
 /// they fail in the call. Any other name is no order type: the reference
 /// refuses it with 321 (ibx#688; observed on paper, 17/10/2026).
-const ORDER_TYPES_NOT_SENT: [&str; 10] = [
+/// "PEG PRIM VOL" and "PEG SRF VOL", names of the documentation, are no
+/// order type of the reference: refused with 321 (ibx#673).
+const ORDER_TYPES_NOT_SENT: [&str; 6] = [
     "LMT + MKT", "REL + LMT", "REL + MKT", "VWAP", "TRAIL REL + MKT", "TRAIL LMT + MKT",
-    "PEG PRIM VOL", "PEG MID VOL", "PEG MKT VOL", "PEG SRF VOL",
 ];
 
 /// The time in force texts an order takes (GTX and NMIN are read as GTC
@@ -2521,7 +2617,7 @@ pub fn parse_condition_time(s: &str, machine_zone: &str) -> Option<ConditionTime
     };
     let implied_zone = zone_words.is_empty();
     let zone = if implied_zone { machine_zone.to_string() } else { zone_words.join(" ") };
-    let tz = jiff::tz::TimeZone::get(crate::config::canonical_zone(&zone)).ok()?;
+    let tz = crate::config::time_zone(crate::config::canonical_zone(&zone)).ok()?;
     let day = match date {
         Some(d) => {
             let (y, m, day): (i16, i8, i64) = (d[0..4].parse().ok()?, d[4..6].parse().ok()?, d[6..8].parse().ok()?);
@@ -2618,23 +2714,100 @@ fn reported_scale_reset(order: &mut ApiOrder, reported: Option<&ApiOrder>) {
     }
 }
 
+/// A scale order's quantity, and its profit taker's quantity and price, as
+/// the server's reports give them (ibx#751; the reference 10.51, paper,
+/// regular hours 12/11/2026): the order's grows when it starts again after
+/// its profit taker filled (an order of 2 shown with 4, 3 and 5); the
+/// profit taker's is what the order filled and not sold yet (1, 2, 3), at
+/// the price the server moved it to.
+fn reported_scale_quantity(order: &mut ApiOrder, reported: Option<&ApiOrder>, profit_taker: bool) {
+    let Some(r) = reported else { return };
+    if order.scale_init_level_size == i32::MAX && !profit_taker {
+        return;
+    }
+    if r.total_quantity > 0.0 && r.total_quantity != f64::MAX && r.total_quantity != order.total_quantity {
+        order.total_quantity = r.total_quantity;
+        order.total_quantity_text.clear();
+    }
+    if profit_taker && r.lmt_price != 0.0 {
+        order.lmt_price = r.lmt_price;
+    }
+}
+
 /// usePriceMgmtAlgo as openOrder reports it (ibx#492): 0 or 1, never
 /// unset, as the reference; the value the server's report gives, else the
 /// caller's, unset read as 0.
-/// The compete values as the server's reports give them (100 and 0.02
-/// until the order is held, then unset), else as the order goes out: a
-/// pegged-to-best order's 100 and 0.02 whatever was set (ibx#469); and
-/// postToAts, which is never sent, unset (the reference 10.51, paper,
-/// regular hours, 19/10/2026, ibx#605).
-fn sent_compete_values(order: &mut ApiOrder, reported: Option<&ApiOrder>) {
-    if let Some(r) = reported {
-        order.min_compete_size = r.min_compete_size;
-        order.compete_against_best_offset = r.compete_against_best_offset;
-    } else if order.order_type.eq_ignore_ascii_case("PEG BEST") {
+/// The compete values the reference shows: a stock order's 100 and 0.02
+/// until a report of the server gives it as held, before its first report
+/// too, then unset; none for a future, a currency pair or a combo; a
+/// pegged-to-best order's 100 and 0.02 until held whatever was set
+/// (ibx#469); and postToAts, which is never sent, unset (the reference
+/// 10.51, paper, regular hours: 19/10/2026, ibx#605; 13/11/2026, 31 orders
+/// of 14 types: a stock stop listed 4 s after its only report still has
+/// them, a closing order listed before any report has them, a future's and
+/// a currency pair's stop and limit orders never have them).
+fn sent_compete_values(order: &mut ApiOrder, held: bool, stock: bool) {
+    if !held && (stock || order.order_type.eq_ignore_ascii_case("PEG BEST")) {
         order.min_compete_size = 100;
         order.compete_against_best_offset = 0.02;
+    } else {
+        order.min_compete_size = i32::MAX;
+        order.compete_against_best_offset = f64::MAX;
     }
     order.post_to_ats = i32::MAX;
+}
+
+/// The limit price the reference shows for a stock's stop order placed
+/// without one, until a report of the server gives the order as held: the
+/// stop price + 0.03, added as doubles (10.51, paper, regular hours
+/// 13/11/2026: nine stop orders on AAPL and KO, both sides, DAY and GTC,
+/// each first openOrder, and the listing 4 s later of the five buys, which
+/// had no other report: 321.7 gives 321.72999999999996, 500 gives 500.03,
+/// 499.99 gives 500.02; 0 once held, and on every openOrder of a future's
+/// and a currency pair's stop).
+///
+/// The same for a trailing order placed with its stop price (20 gives
+/// 20.03). A market-if-touched order and a trailing order without a stop
+/// price show the contract's market price instead, when the session has
+/// its quotes, and 0 when it has none (the same day: PEP, 144.3 on four
+/// orders with the quotes running, both sides, 0 on two orders before the
+/// quotes were asked; KO, 99.03 and 99.04).
+/// None of it once the order was modified (a stop moved before any other
+/// report: 900.03, then 0 with its compete values still shown).
+const STOP_LIMIT_SHOWN: f64 = 0.03;
+
+fn limit_shown_until_held(order: &mut ApiOrder, held: bool, stock: bool, modified: bool, market: impl FnOnce() -> Option<f64>) {
+    let given = |v: f64| v != f64::MAX && v != 0.0;
+    if !stock || modified || held || given(order.lmt_price) {
+        return;
+    }
+    let is = |t: &str| order.order_type.eq_ignore_ascii_case(t);
+    let stop = if is("STP") {
+        order.aux_price
+    } else if is("TRAIL") {
+        order.trail_stop_price
+    } else {
+        f64::MAX
+    };
+    if given(stop) {
+        order.lmt_price = stop + STOP_LIMIT_SHOWN;
+    } else if (is("MIT") || is("TRAIL")) && let Some(price) = market() {
+        order.lmt_price = price;
+    }
+}
+
+/// The market price of [`limit_shown_until_held`]: the midpoint of the bid
+/// and the ask, rounded half up to the cent (the reference 10.51, paper,
+/// regular hours 13/11/2026: ten touched orders on SPY with its quotes
+/// running, ten of ten; 750.03 and 750.06 give 750.05, 749.93 and 749.95
+/// give 749.94; the last price differed on six of them). None without
+/// both sides.
+fn market_price_shown(q: &crate::types::Quote) -> Option<f64> {
+    if q.bid <= 0 || q.ask <= 0 {
+        return None;
+    }
+    let mid = (q.bid as f64 / PRICE_SCALE_F + q.ask as f64 / PRICE_SCALE_F) / 2.0;
+    Some((mid * 100.0 + 0.5).floor() / 100.0)
 }
 
 /// The compete values of a what-if preview's openOrder: 100 and 0.02, a
@@ -2650,10 +2823,15 @@ pub fn preview_compete_values(contract: &ApiContract, order: &mut ApiOrder) {
     }
 }
 
+/// The price management flag openOrder shows: the client's value when it
+/// gave one, even where the flag does not go out (the reference 10.51,
+/// paper, regular hours, 23/11/2026: a stock combo placed with it on and
+/// refused shows 1, ibx#767); else the order's reports.
 fn reported_price_mgmt(order: &mut ApiOrder, reported: Option<&ApiOrder>) {
     order.use_price_mgmt_algo = match reported {
+        _ if order.use_price_mgmt_algo != i32::MAX => i32::from(order.use_price_mgmt_algo != 0),
         Some(r) => r.use_price_mgmt_algo,
-        None => i32::from(order.use_price_mgmt_algo != i32::MAX && order.use_price_mgmt_algo != 0),
+        None => 0,
     };
 }
 
@@ -2705,17 +2883,34 @@ pub const NOT_A_SHAREHOLDER: &str = "Not an insider or substantial shareholder";
 ///   a modify, on its callbacks and on a later listing). PEG BEST after a
 ///   modify is not recorded and follows LMT;
 /// - trailStopPrice of a STP order: its stop price, the new one after a
-///   modify.
+///   modify;
+/// - the same two rules for the other types (the reference 10.51, paper,
+///   regular hours 13/11/2026, every openOrder of each order and its
+///   listing): a closing limit and a midprice order as a LMT (30 gives
+///   31); a stop limit, a market or limit if touched, a relative and a
+///   price improvement order show their auxPrice (500, 30, 0.01, 0.02),
+///   a price improvement order without one its limit price + 1 (100 gives
+///   101, a sell at 900 gives 901); a future's and a currency pair's too
+///   (1000 gives 1001, 0.5 gives 1.5);
+/// - auxPrice 0 for a LMT order, whatever the caller gave (2.0 shown 0.0).
 fn session_order_fields(order: &mut ApiOrder, user: &str, modified: bool) {
     if order.submitter.is_empty() {
         order.submitter = user.to_string();
     }
     let unset = |v: f64| v == f64::MAX || v == 0.0;
     let is = |t: &str| order.order_type.eq_ignore_ascii_case(t);
-    if is("LMT") || is("PEG BEST") {
-        order.trail_stop_price = if modified || unset(order.lmt_price) { f64::MAX } else { order.lmt_price + 1.0 };
-    } else if is("STP") && !unset(order.aux_price) {
-        order.trail_stop_price = order.aux_price;
+    let limit_plus_one = |o: &ApiOrder| if modified || unset(o.lmt_price) { f64::MAX } else { o.lmt_price + 1.0 };
+    if is("LMT") {
+        order.aux_price = 0.0;
+    }
+    if is("LMT") || is("PEG BEST") || is("LOC") || is("MIDPRICE") {
+        order.trail_stop_price = limit_plus_one(order);
+    } else if is("STP") {
+        if !unset(order.aux_price) {
+            order.trail_stop_price = order.aux_price;
+        }
+    } else if is("STP LMT") || is("MIT") || is("LIT") || is("REL") || is("RPI") {
+        order.trail_stop_price = if unset(order.aux_price) { limit_plus_one(order) } else { order.aux_price };
     }
 }
 
@@ -2746,6 +2941,33 @@ pub fn preview_view(contract: &mut ApiContract, order: &mut ApiOrder, placed_exc
     // paper 12/10/2026).
     order.what_if_type = 1;
     placed_contract(contract, placed_exchange, shared);
+}
+
+/// A volatility order sent as a limit or a market order (on a contract
+/// that is no option) shows as such an order, with the server's price and
+/// none of the volatility fields, as the reference's openOrder (ibx#673;
+/// observed: an AAPL stock VOL order as LMT 345.95, paper, regular hours
+/// 16/10/2026).
+fn reported_volatility_order(order: &mut ApiOrder, reported: &ApiOrder) {
+    let volatility = ["VOL", "PEG PRM VOL", "PEG MID VOL", "PEG MKT VOL", "PEG SURF VOL"].iter()
+        .any(|t| order.order_type.eq_ignore_ascii_case(t))
+        || ClientCore::canonical_order_type(&order.order_type).is_some_and(|t| t == "VOL" || t.ends_with(" VOL"));
+    let as_type = reported.order_type.to_uppercase();
+    if !volatility || !matches!(as_type.as_str(), "LMT" | "MKT") {
+        return;
+    }
+    let plain = ApiOrder::default();
+    order.order_type = as_type;
+    order.lmt_price = if order.order_type == "LMT" { reported.lmt_price } else { plain.lmt_price };
+    order.aux_price = plain.aux_price;
+    order.volatility = plain.volatility;
+    order.volatility_type = plain.volatility_type;
+    order.reference_price_type = plain.reference_price_type;
+    order.continuous_update = plain.continuous_update;
+    order.delta_neutral_order_type = plain.delta_neutral_order_type;
+    order.delta_neutral_aux_price = plain.delta_neutral_aux_price;
+    order.stock_range_lower = plain.stock_range_lower;
+    order.stock_range_upper = plain.stock_range_upper;
 }
 
 fn reported_trail_limit(order: &mut ApiOrder, reported: &ApiOrder) {
@@ -2784,6 +3006,7 @@ impl ClientCore {
             con_id_to_instrument: Mutex::new(HashMap::new()),
             account_updates_asked: AtomicBool::new(false),
             next_scale_child: std::sync::atomic::AtomicI64::new(-2),
+            scale_profit_refused: Mutex::new(HashSet::new()),
             slot_exchanges: Mutex::new(HashMap::new()),
             order_slots: Mutex::new(HashMap::new()),
             last_quotes: Mutex::new(HashMap::new()),
@@ -2800,6 +3023,8 @@ impl ClientCore {
             md_delayed_known: Mutex::new(HashSet::new()),
             md_frozen: Mutex::new(HashMap::new()),
             config: Mutex::new(session_config::SessionConfig::paper()),
+            times_shown: std::sync::atomic::AtomicU8::new(0),
+            account_values_rounded: AtomicBool::new(false),
             instrument_params: Mutex::new(HashMap::new()),
             instrument_news: Mutex::new(HashMap::new()),
             md_joins: Mutex::new(Vec::new()),
@@ -2854,6 +3079,7 @@ impl ClientCore {
             finished_combo_params: Mutex::new(HashMap::new()),
             unknown_parent_refused: Mutex::new(HashMap::new()),
             modified_orders: Mutex::new(HashSet::new()),
+            touched_stops: Mutex::new(HashMap::new()),
             modify_undo: Mutex::new(HashMap::new()),
             quote_times: Mutex::new(std::collections::VecDeque::new()),
             silent_executions: Mutex::new(HashSet::new()),
@@ -3643,8 +3869,12 @@ impl ClientCore {
             q.asked.insert(c, had || total);
         }
         // A copied wait: on a paced session only, as the others (ibx#723).
-        if !q.started && control_tx.paced() && !shared.portfolio.pnl_first_wait_off() {
-            q.first_at = Some(shared.client_now() + PNL_FIRST_WAIT);
+        // A replay waits as its recording did, so that it computes at the
+        // reference's times (ibx#757).
+        let first_wait = shared.portfolio.pnl_first_wait_of_recording()
+            .or_else(|| (control_tx.paced() && !shared.portfolio.pnl_first_wait_off()).then_some(PNL_FIRST_WAIT));
+        if !q.started && let Some(first_wait) = first_wait {
+            q.first_at = Some(shared.client_now() + first_wait);
         }
         q.started = true;
         let _ = control_tx.send(ControlCommand::PnlQuotes { con_ids: new, second_price: total });
@@ -3725,6 +3955,14 @@ impl ClientCore {
     }
 
     /// The market data requests of an instrument, in the order they came.
+    /// The last price and last size precisions of a market data request's
+    /// contract, once its definition was read (ibx#725).
+    pub fn precisions_of(&self, req_id: i64, shared: &SharedState) -> Option<(String, String)> {
+        let instrument = *self.req_to_instrument.lock().unwrap().get(&req_id)?;
+        let con_id = *self.md_slot_con_ids.lock().unwrap().get(&instrument)?;
+        shared.market.precisions(con_id)
+    }
+
     pub fn md_requests_of(&self, instrument: InstrumentId) -> Vec<i64> {
         self.instrument_to_req.lock().unwrap().get(&instrument).cloned().unwrap_or_default()
     }
@@ -4201,9 +4439,30 @@ impl ClientCore {
             contract.con_id = reported.as_ref().map_or(0, |r| r.con_id);
         }
         let known = (contract.con_id != 0).then(|| self.get_contract(contract.con_id, shared)).flatten();
+        // The local symbol is the one of the contract's definition, also
+        // when the execution's report carried another code (the reference
+        // 10.51, paper, 13/11/2026: BMW on IBIS, "BMW" in execDetails).
+        if let Some(symbol) = shared.reference.definition_local_symbol(contract.con_id) {
+            contract.local_symbol = symbol;
+        }
         for full in [known, reported].into_iter().flatten().filter(|f| f.con_id == contract.con_id) {
             if contract.local_symbol.is_empty() { contract.local_symbol = full.local_symbol; }
             if contract.trading_class.is_empty() { contract.trading_class = full.trading_class; }
+            // A contract given by its conId alone shows its symbol, type and
+            // currency too, as in the order's openOrder (the reference 10.51,
+            // paper, regular hours 12/11/2026: the fills of AAPL orders
+            // placed by conId).
+            if contract.symbol.is_empty() && contract.sec_type.is_empty() && !full.symbol.is_empty() {
+                contract.symbol = full.symbol;
+                contract.sec_type = full.sec_type;
+                if contract.currency.is_empty() { contract.currency = full.currency; }
+                if contract.last_trade_date_or_contract_month.is_empty() {
+                    contract.last_trade_date_or_contract_month = full.last_trade_date_or_contract_month;
+                }
+                if contract.strike == 0.0 { contract.strike = full.strike; }
+                if contract.right.is_empty() { contract.right = full.right; }
+                if contract.multiplier.is_empty() { contract.multiplier = full.multiplier; }
+            }
         }
         if !venue.is_empty() {
             contract.exchange = venue.to_string();
@@ -4256,6 +4515,17 @@ impl ClientCore {
         });
         if !contract.primary_exchange.is_empty() {
             contract.exchange = std::mem::take(&mut contract.primary_exchange);
+        } else if let Some((primary, class)) = shared.reference.position_venue(con_id) {
+            // A contract known from a trade report of the day: the row
+            // shows the primary exchange and trading class of the
+            // portfolio's lookup, not the venue of the trade.
+            if !primary.is_empty() { contract.exchange = primary; }
+            if contract.trading_class.is_empty() { contract.trading_class = class; }
+        }
+        // The local symbol of its definition (the reference 10.51, paper,
+        // 13/11/2026: "BMW" for BMW on IBIS, traded that day).
+        if let Some(symbol) = shared.reference.definition_local_symbol(con_id) {
+            contract.local_symbol = symbol;
         }
         contract
     }
@@ -4385,6 +4655,17 @@ impl ClientCore {
     }
 
     pub fn subscribe_pnl_single(&self, req_id: i64, con_id: i64) {
+        // The first single request made while the P&L already runs for an
+        // account request: its first answer comes with the next
+        // computation, not at once from the last one (the reference 10.51,
+        // paper, 13/11/2026: five single requests made 2.5 s after the
+        // account's, answered 4 ms after the account's next value). Each
+        // lock is taken alone.
+        let first = self.pnl_single_reqs.lock().unwrap().is_empty();
+        if first {
+            let mut q = self.pnl_quotes.lock().unwrap();
+            q.seen_single = q.grid_generation;
+        }
         self.pnl_single_reqs.lock().unwrap().insert(req_id, con_id);
     }
 
@@ -5194,7 +5475,16 @@ impl ClientCore {
         if !fe.exchange.is_empty() {
             ex.exchange = fe.exchange.clone();
         }
-        ex.client_id = if fe.client_id != 0 { fe.client_id } else { self.client_id.load(Ordering::Relaxed) };
+        // The client the report names; this client for a fill of its own
+        // order whose report names none. An execution of an earlier session
+        // or of another client that names none was placed by client 0 (the
+        // reference 10.51, paper, 13/11/2026: the day's executions of a
+        // client 0, listed with client 0 by a client 197).
+        ex.client_id = if fe.client_id != 0 || fe.replayed || fe.other_client {
+            fe.client_id
+        } else {
+            self.client_id.load(Ordering::Relaxed)
+        };
         if !fe.model_code.is_empty() {
             ex.model_code = fe.model_code.clone();
         }
@@ -5248,6 +5538,35 @@ impl ClientCore {
     /// exactly; the side is read as buy or sell, so `BUY` matches `BOT`;
     /// clientId 0 is every client; the time keeps executions at or after it.
     /// A time that does not parse is logged and not applied.
+    /// The executions of an answer of reqExecutions as they are shown now:
+    /// each with the local symbol of its contract's definition and its time
+    /// in the contract's zone, both known once the contract was looked up
+    /// (the reference 10.51, paper, 13/11/2026: a BMW execution of the day,
+    /// "BMW" and a time in MET).
+    pub fn executions_for(&self, filter: &ExecutionFilter, shared: &SharedState) -> Vec<StoredExecution> {
+        let mut out = self.matching_executions(filter);
+        for se in &mut out {
+            let con_id = se.contract.con_id;
+            if con_id == 0 || se.contract.sec_type.eq_ignore_ascii_case("BAG") {
+                continue;
+            }
+            if let Some(symbol) = shared.reference.definition_local_symbol(con_id) {
+                se.contract.local_symbol = symbol;
+            }
+            self.execution_time_in_zone(shared, con_id, &mut se.execution.time);
+        }
+        out
+    }
+
+    /// The time of an execution of `con_id`, put in the contract's zone
+    /// when it is known and not US/Eastern.
+    pub fn execution_time_in_zone(&self, shared: &SharedState, con_id: i64, time: &mut String) {
+        if let Some(rezoned) = shared.reference.time_zone_id(con_id).and_then(|zone| exec_time_rezoned(time, &zone)) {
+            *time = rezoned;
+        }
+        self.time_as_set(time, true);
+    }
+
     pub fn matching_executions(&self, filter: &ExecutionFilter) -> Vec<StoredExecution> {
         Self::filter_executions(&self.executions.lock().unwrap(), filter)
     }
@@ -5376,7 +5695,33 @@ impl ClientCore {
         }
     }
 
+    /// The quote of a contract whose market data this client has running:
+    /// by the slot of a request made with the conId, else by the slot of a
+    /// request whose contract the engine looked up.
+    fn running_quote(&self, shared: &SharedState, con_id: i64) -> Option<crate::types::Quote> {
+        if con_id == 0 {
+            return None;
+        }
+        let instruments = self.con_id_to_instrument.lock().unwrap();
+        let slots = self.md_slot_con_ids.lock().unwrap();
+        let observers = self.instrument_to_req.lock().unwrap();
+        let runs = |slot: &InstrumentId| observers.get(slot).is_some_and(|reqs| !reqs.is_empty());
+        let slot = instruments.get(&con_id).copied().filter(runs)
+            .or_else(|| slots.iter().find(|(slot, c)| **c == con_id && runs(slot)).map(|(slot, _)| *slot))?;
+        shared.market.try_quote(slot)
+    }
+
     pub fn order_view(&self, order_id: OrderId, shared: &SharedState, status: &str) -> Option<OrderView> {
+        self.order_view_at(order_id, shared, status, None)
+    }
+
+    /// The view of an order for the report counted `at` among the
+    /// session's answers (None: as the order is now). A report written
+    /// before the server gave the order as held shows it as it was then,
+    /// also when the next report came before this one was given (two
+    /// reports of a stop order 2 ms apart, paper 13/11/2026).
+    pub fn order_view_at(&self, order_id: OrderId, shared: &SharedState, status: &str, at: Option<u64>) -> Option<OrderView> {
+        let held = shared.orders.held_since(order_id).is_some_and(|since| at.is_none_or(|at| at >= since));
         let tracked = self.open_orders.lock().unwrap().get(&order_id).cloned();
         let info = shared.orders.get_order_info(order_id);
         // The quantity filled so far, from the fills this client saw or
@@ -5388,8 +5733,17 @@ impl ClientCore {
         let reported_con_id = info.as_ref().map_or(0, |i| i.contract.con_id);
         let mut state = info.as_ref().map(|i| i.order_state.clone()).unwrap_or_default();
         state.status = status.into();
-        let (contract, order, last_fill_price, client_id) = match (tracked, info) {
+        let (contract, order, last_fill_price, client_id, reported_contract) = match (tracked, info) {
             (Some(t), info) => {
+                // The contract the server reported, for an order placed
+                // without a conId on a contract the session has no
+                // definition of (captured 05/10/2026, reqOpenOrders of two
+                // TRAIL orders on SPY placed by symbol).
+                let reported_contract = if t.contract.con_id == 0 {
+                    info.as_ref().filter(|i| i.contract.con_id != 0).map(|i| i.contract.clone())
+                } else {
+                    None
+                };
                 let mut order = t.order;
                 order.order_id = order_id;
                 if let Some(i) = &info {
@@ -5399,10 +5753,45 @@ impl ClientCore {
                     // order shows its parent's number (ibx#509).
                     if !i.order.oca_group.is_empty() { order.oca_group = i.order.oca_group.clone(); }
                     reported_trail_limit(&mut order, &i.order);
+                    reported_volatility_order(&mut order, &i.order);
                 }
                 reported_price_mgmt(&mut order, info.as_ref().map(|i| &i.order));
-                sent_compete_values(&mut order, info.as_ref().map(|i| &i.order));
+                // A stock order: by the contract as placed, else as the
+                // session knows it, else as the server reported it; a
+                // contract of no known type is taken as a stock.
+                let named = |c: &ApiContract| (!c.sec_type.is_empty()).then(|| c.sec_type.to_ascii_uppercase());
+                let known_id = if t.contract.con_id != 0 { t.contract.con_id } else { reported_con_id };
+                let sec_type = named(&t.contract)
+                    .or_else(|| (known_id != 0).then(|| self.get_contract(known_id, shared)).flatten().and_then(|c| named(&c)))
+                    .or_else(|| info.as_ref().and_then(|i| named(&i.contract)));
+                let stock = sec_type.as_deref().is_none_or(|s| s == "STK");
+                sent_compete_values(&mut order, held, stock);
+                let modified = self.modified_orders.lock().unwrap().contains(&order_id);
+                limit_shown_until_held(&mut order, held, stock, modified,
+                    || self.running_quote(shared, known_id).and_then(|q| market_price_shown(&q)));
                 reported_scale_reset(&mut order, info.as_ref().map(|i| &i.order));
+                // The profit taker this client made for a scale order: a
+                // child under a negative id.
+                let profit_taker = order_id < 0 && order.parent_id > 0;
+                reported_scale_quantity(&mut order, info.as_ref().map(|i| &i.order), profit_taker);
+                // A profit taker the server refused: its order shows no
+                // profit offset from then on.
+                if profit_taker && status == "Inactive" {
+                    self.scale_profit_refused.lock().unwrap().insert(order.parent_id);
+                } else if order.scale_init_level_size != i32::MAX && order.scale_profit_offset != f64::MAX
+                    && self.scale_profit_refused.lock().unwrap().contains(&order_id)
+                {
+                    order.scale_profit_offset = f64::MAX;
+                }
+                // A filled scale order shows no price adjustment: the
+                // server's report of the filled order has none (ibx#751; the
+                // reference 10.51, paper, 13/11/2026 regular hours: an
+                // order placed with an adjustment of 0.05 every 10 s shows
+                // both until its last fill, and neither once Filled).
+                if status == "Filled" && order.scale_init_level_size != i32::MAX {
+                    order.scale_price_adjust_value = f64::MAX;
+                    order.scale_price_adjust_interval = i32::MAX;
+                }
                 reported_auto_cancel_date(&mut order, info.as_ref().map(|i| &i.order));
                 // The order of this client carries its client id, as the
                 // reference's openOrder (ibx#486).
@@ -5459,15 +5848,28 @@ impl ClientCore {
                 {
                     order.post_only = false;
                 }
-                let modified = self.modified_orders.lock().unwrap().contains(&order_id);
                 session_order_fields(&mut order, &shared.reference.user_name(), modified);
-                (t.contract, order, t.last_fill_price, client_id)
+                // A market-if-touched order keeps the trail stop price it
+                // was placed with: a modify of its trigger changes its
+                // auxPrice alone (the reference 10.51, paper, regular hours
+                // 13/11/2026: 900 moved to 901, every later openOrder and
+                // the listing with auxPrice 901 and trailStopPrice 900).
+                if order.order_type.eq_ignore_ascii_case("MIT") && order.trail_stop_price != f64::MAX {
+                    let mut placed = self.touched_stops.lock().unwrap();
+                    order.trail_stop_price = *placed.entry(order_id).or_insert(order.trail_stop_price);
+                }
+                (t.contract, order, t.last_fill_price, client_id, reported_contract)
             }
             // An order the server reported: its own client id, and no
             // submitter (ibx#519).
             (None, Some(i)) if i.parent_id_known => {
                 let client_id = i.order.client_id as i64;
                 let mut order = i.order;
+                // The compete values of a stock order not held yet only.
+                if !i.contract.sec_type.is_empty() && !i.contract.sec_type.eq_ignore_ascii_case("STK") {
+                    order.min_compete_size = i32::MAX;
+                    order.compete_against_best_offset = f64::MAX;
+                }
                 // An order this client placed and saw end is still an
                 // order of the session (the leg fills after a combo's
                 // Filled report).
@@ -5481,7 +5883,7 @@ impl ClientCore {
                         order.smart_combo_routing_params = p.clone();
                     }
                 }
-                (i.contract, order, 0.0, client_id)
+                (i.contract, order, 0.0, client_id, None)
             }
             (None, _) => return None,
         };
@@ -5490,13 +5892,20 @@ impl ClientCore {
         let mut contract = if contract.con_id != 0 && !bag {
             self.get_contract(contract.con_id, shared).unwrap_or(contract)
         } else if reported_con_id != 0 && !bag {
-            self.get_contract(reported_con_id, shared).unwrap_or(contract)
+            self.get_contract(reported_con_id, shared).or(reported_contract).unwrap_or(contract)
         } else {
             contract
         };
         placed_contract(&mut contract, &placed_exchange, shared);
         let mut order = order;
         reported_unset_values(&mut order);
+        // A combo order shows no compete values, from its first report on
+        // (the reference 10.51, paper, regular hours 13/11/2026: a combo
+        // of two funds the server refused, both openOrder of it).
+        if bag {
+            order.min_compete_size = i32::MAX;
+            order.compete_against_best_offset = f64::MAX;
+        }
         // The start time in the zone of the contract's trading hours, as
         // the reference shows it (ibx#598, paper 12/10/2026: "16:00:00" on
         // a Paris machine shows "20261012 10:00:00 US/Eastern").
@@ -5956,53 +6365,27 @@ impl ClientCore {
             }
         }
 
-        // Local tracked orders (non-terminal), enriched from secdef cache
-        {
-            let orders = self.open_orders.lock().unwrap();
-            for (&oid, o) in orders.iter() {
-                if is_open_status(&o.status) {
-                    let info = shared.orders.get_order_info(oid);
-                    // An order placed without a conId shows the contract the
-                    // server reported (captured 05/10/2026, reqOpenOrders of
-                    // two TRAIL orders on SPY placed by symbol).
-                    let con_id = if o.contract.con_id != 0 {
-                        o.contract.con_id
-                    } else {
-                        info.as_ref().map_or(0, |i| i.contract.con_id)
-                    };
-                    let mut contract = if con_id != 0 {
-                        self.get_contract(con_id, shared)
-                            .or_else(|| info.as_ref().map(|i| i.contract.clone()).filter(|c| c.con_id == con_id))
-                            .unwrap_or_else(|| o.contract.clone())
-                    } else {
-                        o.contract.clone()
-                    };
-                    let mut order = o.order.clone();
-                    if let Some(info) = &info {
-                        reported_trail_limit(&mut order, &info.order);
-                        // The OCA group the order has on the server, as in
-                        // the order's own openOrder (ibx#509, ibx#547).
-                        if !info.order.oca_group.is_empty() { order.oca_group = info.order.oca_group.clone(); }
-                    }
-                    reported_price_mgmt(&mut order, info.as_ref().map(|i| &i.order));
-                    reported_scale_reset(&mut order, info.as_ref().map(|i| &i.order));
-                    reported_auto_cancel_date(&mut order, info.as_ref().map(|i| &i.order));
-                    let modified = self.modified_orders.lock().unwrap().contains(&oid);
-                    session_order_fields(&mut order, &shared.reference.user_name(), modified);
-                    placed_contract(&mut contract, &o.contract.exchange, shared);
-                    reported_unset_values(&mut order);
-                    Self::apply_combo_view(oid, &mut contract, &mut order, shared);
-                    result.push((oid, TrackedOrder {
-                        contract,
-                        order,
-                        status: o.status.clone(),
-                        filled: o.filled,
-                        remaining: o.remaining,
-                        instrument: o.instrument,
-                        last_fill_price: o.last_fill_price,
-                    }));
-                }
-            }
+        // The orders this client tracks, not ended: each as its openOrder
+        // shows it, the listing is the same view of the order (the
+        // reference 10.51, paper, regular hours 13/11/2026: a stop order
+        // listed 4 s after its only report, the same fields as that
+        // report's openOrder; an order placed with outside RTH, dropped
+        // with 2109, listed without it).
+        let open: Vec<(OrderId, TrackedOrder)> = self.open_orders.lock().unwrap().iter()
+            .filter(|(_, o)| is_open_status(&o.status))
+            .map(|(&oid, o)| (oid, o.clone()))
+            .collect();
+        for (oid, o) in open {
+            let Some(view) = self.order_view(oid, shared, &o.status) else { continue };
+            result.push((oid, TrackedOrder {
+                contract: view.contract,
+                order: view.order,
+                status: o.status,
+                filled: o.filled,
+                remaining: o.remaining,
+                instrument: o.instrument,
+                last_fill_price: o.last_fill_price,
+            }));
         }
 
         // Add shared-only entries not already present from local
@@ -6160,6 +6543,18 @@ impl ClientCore {
         if q.generation == 0 {
             rows.truncate(1);
         }
+        // The second computation: the account requests get the first
+        // value's row alone, now at its P&L price, then all rows (ibx#746;
+        // the reference 10.51, paper: 8 of 10 session starts from 15/10 to
+        // 12/11/2026, the two values 3 to 5 ms apart; regular hours
+        // 12/11/2026: -30.114178 at the mark, -29.914593 at the P&L price,
+        // then the sum of the five rows).
+        if q.generation >= 1 && due && !std::mem::replace(&mut q.second_done, true)
+            && rows.len() > 1 && !self.pnl_reqs.lock().unwrap().is_empty()
+        {
+            q.second_rows = Some(rows.clone());
+            rows.truncate(1);
+        }
         q.rows = rows;
         q.generation += 1;
         if due {
@@ -6197,7 +6592,15 @@ impl ClientCore {
     /// The computation of the last grid tick (ibx#723).
     fn grid_pnl(&self, shared: &SharedState) -> u64 {
         self.compute_pnl(shared);
-        self.pnl_quotes.lock().unwrap().grid_generation
+        let mut q = self.pnl_quotes.lock().unwrap();
+        // The single requests read all rows: a first row held alone for the
+        // account requests (ibx#746) is completed first.
+        if let Some(rows) = q.second_rows.take() {
+            q.rows = rows;
+            q.generation += 1;
+            q.grid_generation = q.generation;
+        }
+        q.grid_generation
     }
 
     /// The reqPnL values of the last computation (ibx#511): each field the
@@ -6207,6 +6610,27 @@ impl ClientCore {
     /// them when they differ from what it got last; a request started
     /// after a computation gets the next one.
     pub fn poll_pnl(&self, shared: &SharedState) -> Vec<PnlUpdate> {
+        let mut out = self.poll_pnl_once(shared);
+        // The second computation's all rows, right after its first row.
+        let second = {
+            let mut q = self.pnl_quotes.lock().unwrap();
+            match q.second_rows.take() {
+                Some(rows) => {
+                    q.rows = rows;
+                    q.generation += 1;
+                    q.grid_generation = q.generation;
+                    true
+                }
+                None => false,
+            }
+        };
+        if second {
+            out.extend(self.poll_pnl_once(shared));
+        }
+        out
+    }
+
+    fn poll_pnl_once(&self, shared: &SharedState) -> Vec<PnlUpdate> {
         if self.pnl_reqs.lock().unwrap().is_empty() {
             return Vec::new();
         }
@@ -6221,6 +6645,8 @@ impl ClientCore {
                 let mut total: Option<f64> = None;
                 for r in q.rows.iter().filter(|r| r.in_totals) {
                     if let PnlValue::Valid(v) = f(r) {
+                        // In the account's currency.
+                        let v = v * r.fx;
                         total = Some(total.map_or(v, |t| t + v));
                     }
                 }
@@ -7392,17 +7818,20 @@ impl ClientCore {
     pub fn refusal_before_sending_with(order: &ApiOrder, exchange: &str, contract_month: &str, account_pending: bool,
         form_10_40: bool, open_close_required: bool) -> Option<(i64, String)>
     {
-        Self::refusal_before_sending_fa(order, exchange, contract_month, account_pending, form_10_40, open_close_required, false)
+        Self::refusal_before_sending_fa(order, exchange, contract_month, account_pending, form_10_40, open_close_required, false, None)
     }
 
     /// `refusal_before_sending_with` on a session that may be an FA one
-    /// (ibx#507).
+    /// (ibx#507). `session`: the account and the logon's super user and
+    /// omnibus flags, for the short-sale rules the reference checks among
+    /// those of the volatility orders (ibx#673).
+    #[allow(clippy::too_many_arguments)]
     pub fn refusal_before_sending_fa(order: &ApiOrder, exchange: &str, contract_month: &str, account_pending: bool,
-        form_10_40: bool, open_close_required: bool, fa: bool) -> Option<(i64, String)>
+        form_10_40: bool, open_close_required: bool, fa: bool, session: Option<(&str, bool, bool)>) -> Option<(i64, String)>
     {
         Self::read_refusal(order)
             .or_else(|| Self::exchange_refusal(exchange))
-            .or_else(|| Self::order_rule_refusal(order, exchange, contract_month, account_pending, form_10_40, open_close_required, fa))
+            .or_else(|| Self::order_rule_refusal(order, exchange, contract_month, account_pending, form_10_40, open_close_required, fa, session))
             .or_else(|| Self::fractional_quantity_refusal(order))
             .or_else(|| Self::good_till_date_unreadable(order, form_10_40))
             .or_else(|| Self::good_after_time_unreadable(order, form_10_40))
@@ -7691,13 +8120,101 @@ impl ClientCore {
         self.held_orders.lock().unwrap().iter().find(|(id, ..)| *id == parent_id).map(|(_, c, o)| (c.clone(), o.clone()))
     }
 
-    /// A volatility order whose volatility type is not 1 or 2: refused at
-    /// once with 321, nothing sent, the id not kept (ibx#673; the reference
-    /// 10.51, paper, regular hours 16/10/2026: an AAPL call without a
-    /// volatility type, 321 within 2 ms, its cancel 10147).
-    fn volatility_type_refusal(order: &ApiOrder) -> Option<(i64, String)> {
-        (order.order_type.eq_ignore_ascii_case("VOL") && !matches!(order.volatility_type, 1 | 2)).then(|| (321,
-            "Error validating request.-'PlaceOrder(3)' : cause - Volatility Type must be 1 or 2 for VOL orders.  Do not set it for other order types.".to_string()))
+    /// The checks the reference makes on an order of the volatility types
+    /// (VOL and the four pegged to volatility) as it reads it, before its
+    /// contract is used, in its order (ibx#673): a short sale slot without
+    /// a hedge, GTC (10052), outside regular hours, the volatility, the
+    /// volatility type (observed: an AAPL call without a type, 321 within 2
+    /// ms, paper, regular hours 16/10/2026; the others not observed yet),
+    /// the pegged types' offset (the auxPrice), the stock range. Refused at
+    /// once, nothing sent, the id not kept.
+    fn volatility_type_refusal(order: &ApiOrder, session: Option<(&str, bool, bool)>) -> Option<(i64, String)> {
+        let kind = Self::canonical_order_type(&order.order_type).map_or_else(|| order.order_type.to_uppercase(), str::to_string);
+        let cause = |text: &str| Some((321, format!("Error validating request.-'PlaceOrder(3)' : cause - {text}")));
+        let set = |v: f64| v != f64::MAX;
+        // The hedge's type, as the reference reads it: a name it does not
+        // know is none.
+        let hedge = {
+            let name = order.delta_neutral_order_type.to_uppercase();
+            let name = Self::canonical_order_type(&name).map_or(name, str::to_string);
+            (ORDER_TYPES_SENT.contains(&name.as_str())).then_some(name)
+        };
+        let peg = match kind.as_str() {
+            "VOL" => None,
+            "PEG PRM VOL" | "PEG MID VOL" | "PEG MKT VOL" | "PEG SURF VOL" => Some(kind.as_str()),
+            _ => {
+                // Another type with a field of the volatility types (not
+                // observed yet).
+                let range = set(order.stock_range_lower) || set(order.stock_range_upper);
+                return if order.continuous_update || hedge.is_some() || set(order.delta_neutral_aux_price) {
+                    cause("Cannot set VOL attribute on non-VOL order.")
+                } else if range && !matches!(kind.as_str(), "PEG STK" | "PEG BENCH") {
+                    cause("Can only set stock range attribute on VOL or RELATIVE_TO_STOCK order.")
+                } else if set(order.volatility) {
+                    cause("VOL order requires non-negative floating point value for volatility.  Do not set it for other order types.")
+                } else if order.volatility_type != i32::MAX {
+                    cause("Volatility Type must be 1 or 2 for VOL orders.  Do not set it for other order types.")
+                } else if order.reference_price_type != i32::MAX {
+                    cause("Reference Price Type must be 1 or 2 for volatility order management.  Do not set it for non-VOL orders.")
+                } else {
+                    None
+                };
+            }
+        };
+        let no_hedge = hedge.is_none();
+        if no_hedge && order.short_sale_slot != 0 {
+            return cause("Short sale slot may be specified for delta hedge orders only.");
+        }
+        // The short-sale rules come next in the reference's order.
+        let short = ["SSHORT", "SSHRT", "SSHORTX", "SSHRTX"].iter().any(|a| order.action.eq_ignore_ascii_case(a));
+        if short && let Some((account, super_user, omnibus)) = session
+            && let Err(text) = crate::engine::hot_loop::order_builder::short_sale_check(&order.attrs(), account, super_user, omnibus)
+        {
+            return cause(text);
+        }
+        if order.tif.eq_ignore_ascii_case("GTC") {
+            return Some((10052, "Invalid time in force".to_string()));
+        }
+        if order.outside_rth {
+            return cause("The \"Outside Regular Trading Hours\" flag is not valid for this order.");
+        }
+        let volatility_needed = match peg {
+            None => !set(order.volatility) || order.volatility < 0.0,
+            Some("PEG MID VOL" | "PEG MKT VOL") if order.continuous_update => !set(order.volatility) || order.volatility <= 0.0,
+            _ => false,
+        };
+        if volatility_needed {
+            return cause("VOL order requires non-negative floating point value for volatility.  Do not set it for other order types.");
+        }
+        if !matches!(order.volatility_type, 1 | 2) {
+            return cause("Volatility Type must be 1 or 2 for VOL orders.  Do not set it for other order types.");
+        }
+        // The hedge: limit, market, relative, passive relative or RPI;
+        // only the relative ones take an aux price.
+        if let Some(hedge) = &hedge {
+            if !matches!(hedge.as_str(), "LMT" | "MKT" | "REL" | "PASSV REL" | "RPI") {
+                return cause("Delta hedge order type is not allowed.");
+            }
+            if matches!(hedge.as_str(), "LMT" | "MKT") && set(order.delta_neutral_aux_price) {
+                return cause("Delta hedge order type requires that no delta hedge aux price be specified.");
+            }
+        }
+        if let Some(peg) = peg && set(order.aux_price) {
+            let offset = order.aux_price;
+            let zero_refused = peg == "PEG MKT VOL";
+            let below_refused = matches!(peg, "PEG PRM VOL" | "PEG MKT VOL");
+            if (offset == 0.0 && zero_refused) || (offset < 0.0 && below_refused) {
+                return cause("Invalid offset value");
+            }
+        }
+        let (lower, upper) = (order.stock_range_lower, order.stock_range_upper);
+        if (set(lower) && lower < 0.0) || (set(upper) && upper < 0.0) {
+            return cause("Stock range attributes cannot be negative.");
+        }
+        if set(lower) && set(upper) && lower >= upper {
+            return cause("If both are set, lower stock range attribute must be less than high stock range attribute.");
+        }
+        None
     }
 
     /// The reading of a hedge order (ibx#614; the reference 10.51, paper,
@@ -7823,15 +8340,19 @@ impl ClientCore {
     /// a negative API order id, the opposite side, a limit at the order's
     /// price moved by the offset, the order's quantity and time in force,
     /// auto-reset as the order's (the reference 10.51, paper, 18/10/2026,
-    /// market closed: ids -2 to -6, each child's openOrder with its parent's
-    /// id). The child is tracked as an order of this client; its id goes
-    /// to the engine with the order.
-    pub fn scale_profit_child(&self, cmd: &mut ControlCommand, contract: &ApiContract, order: &ApiOrder, parent_id: OrderId, instrument: InstrumentId) {
+    /// market closed: each child's openOrder with its parent's id). The
+    /// child is tracked as an order of this client; its id goes to the
+    /// engine with the order. `shared_lowest_child`: the lowest negative
+    /// API order id the session's reports gave, 0 for none.
+    pub fn scale_profit_child(&self, cmd: &mut ControlCommand, contract: &ApiContract, order: &ApiOrder, parent_id: OrderId, instrument: InstrumentId,
+        shared_lowest_child: i64) {
         let ControlCommand::Order(req) = cmd else { return };
         if matches!(req, OrderRequest::Modify { .. }) { return; }
         let Some(scale) = req.new_order_attrs_mut().and_then(|a| a.scale.as_mut()) else { return };
         let Some(offset) = scale.profit_offset else { return };
-        let child_id = self.next_scale_child.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        let below = shared_lowest_child - 1;
+        let child_id = self.next_scale_child.fetch_min(below, std::sync::atomic::Ordering::Relaxed).min(below);
+        self.next_scale_child.store(child_id - 1, std::sync::atomic::Ordering::Relaxed);
         scale.profit_child_id = Some(child_id);
         let offset = offset as f64 / crate::types::PRICE_SCALE as f64;
         let buy = order.action.eq_ignore_ascii_case("BUY");
@@ -8042,8 +8563,9 @@ impl ClientCore {
     /// intent of its orders; the reference 10.51's rule takes it from an
     /// institutional or omnibus logon and some other account kinds, ibx
     /// from the first two (ibx#688).
+    #[allow(clippy::too_many_arguments)]
     fn order_rule_refusal(order: &ApiOrder, exchange: &str, contract_month: &str, account_pending: bool, form_10_40: bool,
-        open_close_required: bool, fa: bool) -> Option<(i64, String)>
+        open_close_required: bool, fa: bool, session: Option<(&str, bool, bool)>) -> Option<(i64, String)>
     {
         let refuse = |cause: &str| Some((321, format!("Error validating request.-'PlaceOrder(3)' : cause - {}", cause)));
         let order_type = order.order_type.to_uppercase();
@@ -8172,6 +8694,11 @@ impl ClientCore {
         // last, 4 bid/ask, 7 last or bid/ask, 8 midpoint.
         if !matches!(order.trigger_method, 0..=4 | 7 | 8) {
             return refuse("Invalid trigger method");
+        }
+        // The fields of the volatility orders, after the trigger method, as
+        // the reference (ibx#673).
+        if let Some(refusal) = Self::volatility_type_refusal(order, session) {
+            return Some(refusal);
         }
         // An auxPrice of 0 is not refused here: the reference 10.51 sends
         // such a stop, touched or RPI order and the server refuses or
@@ -8487,13 +9014,13 @@ impl ClientCore {
     ) -> Option<(i64, String)> {
         let no_single = shared.reference.logon_features().split(',').any(|f| f == ATTACHED_NOT_IN_ONE_REQUEST_FEATURE);
         Self::attached_orders_read_refusal(order, no_single)
-            .or_else(|| Self::volatility_type_refusal(order))
             .or_else(|| self.hedge_read_refusal(order_id, sec_type, order, shared))
             .or_else(|| Self::sell_long_refusal(order))
             .or_else(|| {
                 let (super_user, omnibus) = shared.reference.short_sale_flags();
                 Self::refusal_before_sending_fa(order, exchange, contract_month, account_pending,
-                    shared.reference.form_10_40(), super_user || omnibus, shared.reference.fa_session())
+                    shared.reference.form_10_40(), super_user || omnibus, shared.reference.fa_session(),
+                    Some((account, super_user, omnibus)))
             })
             .or_else(|| Self::fa_method_refusal(order, &shared.reference))
             .or_else(|| self.quote_limit_refusal(order_id, order))
@@ -8897,7 +9424,7 @@ impl ClientCore {
             "SNAP PRIM" => OrderKind::SnapPri { offset: scale(aux_or_zero(order.aux_price)) },
             "PEG BENCH" => Self::peg_bench_kind(order),
             "TRAIL MIT" | "TRAIL LIT" | "PEG BEST" | "RPI" | "PASSV REL" => Self::new_type_kind(order),
-            "VOL" => Self::volatility_kind(order),
+            "VOL" | "PEG PRM VOL" | "PEG MID VOL" | "PEG MKT VOL" | "PEG SURF VOL" => Self::volatility_kind(order),
             // Refused by the engine before anything is sent (ibx#745).
             "PEG STK" => OrderKind::PegStk { delta: order.delta },
             "QUOTE" => OrderKind::Quote,
@@ -8909,7 +9436,17 @@ impl ClientCore {
     /// other values refused at reading).
     fn volatility_kind(order: &ApiOrder) -> OrderKind {
         let volatility = if order.volatility == f64::MAX { 0 } else { price_or_zero(order.volatility) };
-        OrderKind::Volatility { volatility, vol_type: u8::try_from(order.volatility_type).unwrap_or(0) }
+        let peg = match Self::canonical_order_type(&order.order_type).map_or_else(|| order.order_type.to_uppercase(), str::to_string).as_str() {
+            "PEG PRM VOL" => b'P',
+            "PEG MID VOL" => b'D',
+            "PEG MKT VOL" => b'M',
+            "PEG SURF VOL" => b'S',
+            _ => 0,
+        };
+        // The client's limit price is taken by the pegged types only; VOL
+        // ignores it, as the reference (ibx#673).
+        let price = if peg == 0 { 0 } else { price_or_zero(aux_or_zero(order.lmt_price)) };
+        OrderKind::Volatility { volatility, vol_type: u8::try_from(order.volatility_type).unwrap_or(0), peg, price }
     }
 
     /// A TRAIL MIT, TRAIL LIT, PEG BEST, RPI or PASSV REL order from the
@@ -9313,7 +9850,7 @@ impl ClientCore {
             "PEG BENCH" => ex(Self::peg_bench_kind(order)),
             // One encoder for each of these types too (ibx#469).
             "TRAIL MIT" | "TRAIL LIT" | "PEG BEST" | "RPI" | "PASSV REL" => ex(Self::new_type_kind(order)),
-            "VOL" => ex(Self::volatility_kind(order)),
+            "VOL" | "PEG PRM VOL" | "PEG MID VOL" | "PEG MKT VOL" | "PEG SURF VOL" => ex(Self::volatility_kind(order)),
             // Refused by the engine before anything is sent (ibx#745).
             "PEG STK" => ex(OrderKind::PegStk { delta: order.delta }),
             "QUOTE" => ex(OrderKind::Quote),
@@ -9399,7 +9936,7 @@ mod tests {
     // the zone's standard name, its daylight name only for a zone on GMT.
     #[test]
     fn auto_cancel_date_in_the_machine_zone() {
-        let tz = |n: &str| jiff::tz::TimeZone::get(n).unwrap();
+        let tz = |n: &str| crate::config::time_zone(n).unwrap();
         assert_eq!(auto_cancel_date_view("20270331-20:00:00", &tz("Europe/Paris")).as_deref(), Some("20270331 22:00:00 CET"));
         assert_eq!(auto_cancel_date_view("20270131-20:00:00", &tz("Europe/Paris")).as_deref(), Some("20270131 21:00:00 CET"));
         assert_eq!(auto_cancel_date_view("20270630-20:00:00", &tz("Europe/London")).as_deref(), Some("20270630 21:00:00 BST"));
@@ -9744,6 +10281,8 @@ mod tests {
         let mut q = core.pnl_quotes.lock().unwrap();
         q.started = true;
         q.generation = q.generation.max(1);
+        // Past the session's second computation (ibx#746).
+        q.second_done = true;
         q.computed_at = None;
     }
 
@@ -10029,8 +10568,17 @@ mod tests {
             _ => None,
         };
         assert!((unreal(1).unwrap() - 2.0 * 5.0 * 10.0).abs() < 1e-6, "{:?}", unreal(1));
-        assert!((unreal(2).unwrap() - 10.0 * 10.0 * 0.72).abs() < 1e-6, "{:?}", unreal(2));
+        // The row in its own currency, with the rate the account's P&L counts
+        // it at (the reference 10.51, paper, 13/11/2026: a BMW position).
+        assert!((unreal(2).unwrap() - 10.0 * 10.0).abs() < 1e-6, "{:?}", unreal(2));
+        assert_eq!(rows.iter().find(|r| r.con_id == 2).unwrap().fx, 0.72);
         assert_eq!(unreal(3), None, "no rate for JPY");
+        // The account's unrealized P&L: the future's, plus the CAD row at the rate.
+        let core = ClientCore::new();
+        core.subscribe_pnl(9);
+        pnl_ready(&core);
+        let total = core.poll_pnl(&shared).pop().expect("the account's P&L");
+        assert!((total.unrealized_pnl - (100.0 + 100.0 * 0.72)).abs() < 1e-6, "{}", total.unrealized_pnl);
     }
 
     #[test]
@@ -10151,6 +10699,25 @@ mod tests {
         let update = core.poll_pnl(&shared).pop().expect("callback must fire");
         assert!((update.daily_pnl - 1.0).abs() < 1e-6, "daily={}", update.daily_pnl);
         assert!((update.unrealized_pnl - 1.0).abs() < 1e-6, "unreal={}", update.unrealized_pnl);
+    }
+
+    // The reference 10.51 (paper, 13/11/2026): single requests made 2.5 s
+    // after the account's get their first answer with the account's next
+    // value, on the grid.
+    #[test]
+    fn a_single_request_made_while_the_pnl_runs_waits_for_the_next_computation() {
+        let (core, shared) = (ClientCore::new(), SharedState::new());
+        seed_pnl_position(&core, &shared, 111, 0, 1, 100.0, 105.0, 0.0);
+        core.subscribe_pnl(40);
+        pnl_ready(&core);
+        assert_eq!(core.poll_pnl(&shared).len(), 1, "the account's value");
+        core.subscribe_pnl_single(41, 111);
+        assert!(core.poll_pnl_single(&shared).is_empty(), "not from the last computation");
+        // The next computation, a second later.
+        *core.pnl_quotes.lock().unwrap().computed_at_mut().unwrap() -= PNL_RECALC;
+        shared.portfolio.set_pnl_price(111, 106.0);
+        core.poll_pnl(&shared);
+        assert_eq!(core.poll_pnl_single(&shared).len(), 1);
     }
 
     // ── poll_pnl_single regression tests (#168) ──
@@ -10404,7 +10971,13 @@ mod tests {
         }
         assert!(core.poll_pnl(&shared).is_empty(), "paced: once a second");
         *core.pnl_quotes.lock().unwrap().computed_at_mut().unwrap() -= PNL_RECALC;
-        let full = core.poll_pnl(&shared).pop().expect("all rows");
+        // The second computation: the first row alone, at its P&L price,
+        // then all rows (ibx#746).
+        let mut second = core.poll_pnl(&shared);
+        assert_eq!(second.len(), 2, "the first row alone, then all rows");
+        let full = second.pop().expect("all rows");
+        let one_row = second.pop().expect("the first row");
+        assert_eq!((one_row.daily_pnl, one_row.unrealized_pnl, one_row.realized_pnl), (-73.19997558593786, 42.285724414062315, 0.0));
         assert_eq!(full.daily_pnl, 0.9497729858385355);
         assert_eq!(full.unrealized_pnl, -990.9473989141641);
         assert!((full.realized_pnl - -716.9810584).abs() < 1e-9, "{}", full.realized_pnl);
@@ -10725,11 +11298,66 @@ mod tests {
         let vol = |vol_type: i32| ApiOrder { order_type: "VOL".into(), volatility: 30.0, volatility_type: vol_type, ..lmt(0.0) };
         let text = "Error validating request.-'PlaceOrder(3)' : cause - Volatility Type must be 1 or 2 for VOL orders.  Do not set it for other order types.";
         for bad in [0, 3, i32::MAX] {
-            assert_eq!(ClientCore::volatility_type_refusal(&vol(bad)), Some((321, text.to_string())), "{bad}");
+            assert_eq!(ClientCore::volatility_type_refusal(&vol(bad), None), Some((321, text.to_string())), "{bad}");
         }
-        assert_eq!(ClientCore::volatility_type_refusal(&vol(2)), None);
-        assert_eq!(ClientCore::volatility_type_refusal(&lmt(1.0)), None, "another type");
-        assert!(matches!(ClientCore::order_kind(&vol(1)), Ok(OrderKind::Volatility { vol_type: 1, .. })));
+        assert_eq!(ClientCore::volatility_type_refusal(&vol(2), None), None);
+        assert_eq!(ClientCore::volatility_type_refusal(&lmt(1.0), None), None, "another type");
+        assert!(matches!(ClientCore::order_kind(&vol(1)), Ok(OrderKind::Volatility { vol_type: 1, peg: 0, price: 0, .. })));
+
+        // The reference's other checks of the volatility types, in its
+        // order (ibx#673; not observed yet).
+        let cause = |t: &str| Some((321, format!("Error validating request.-'PlaceOrder(3)' : cause - {t}")));
+        let with = |f: &dyn Fn(&mut ApiOrder)| { let mut o = vol(2); f(&mut o); ClientCore::volatility_type_refusal(&o, None) };
+        assert_eq!(with(&|o| o.short_sale_slot = 1), cause("Short sale slot may be specified for delta hedge orders only."));
+        assert_eq!(with(&|o| o.tif = "GTC".into()), Some((10052, "Invalid time in force".to_string())));
+        assert_eq!(with(&|o| o.outside_rth = true), cause("The \"Outside Regular Trading Hours\" flag is not valid for this order."));
+        let no_vol = cause("VOL order requires non-negative floating point value for volatility.  Do not set it for other order types.");
+        assert_eq!(with(&|o| o.volatility = f64::MAX), no_vol);
+        assert_eq!(with(&|o| o.volatility = -1.0), no_vol);
+        assert_eq!(with(&|o| o.volatility = 0.0), None, "0 passes");
+        assert_eq!(with(&|o| o.stock_range_lower = -1.0), cause("Stock range attributes cannot be negative."));
+        assert_eq!(with(&|o| { o.stock_range_lower = 5.0; o.stock_range_upper = 5.0; }),
+            cause("If both are set, lower stock range attribute must be less than high stock range attribute."));
+        // The pegged types: names, offsets.
+        let peg = |t: &str, offset: f64| ApiOrder { order_type: t.into(), aux_price: offset, ..vol(2) };
+        let bad_offset = cause("Invalid offset value");
+        assert_eq!(ClientCore::volatility_type_refusal(&peg("PEG PRM VOL", -1.0), None), bad_offset);
+        assert_eq!(ClientCore::volatility_type_refusal(&peg("PPV", 0.0), None), None);
+        assert_eq!(ClientCore::volatility_type_refusal(&peg("PEG MKT VOL", 0.0), None), bad_offset);
+        assert_eq!(ClientCore::volatility_type_refusal(&peg("PMV", -1.0), None), bad_offset);
+        assert_eq!(ClientCore::volatility_type_refusal(&peg("PEG MID VOL", -1.0), None), None);
+        assert_eq!(ClientCore::volatility_type_refusal(&peg("PEG SURF VOL", -1.0), None), None);
+        assert_eq!(ClientCore::volatility_type_refusal(&ApiOrder { volatility: f64::MAX, ..peg("PEG MID VOL", 1.0) }, None), None, "no volatility needed");
+        assert_eq!(ClientCore::volatility_type_refusal(&ApiOrder { volatility: 0.0, continuous_update: true, ..peg("PEG MKT VOL", 1.0) }, None), no_vol);
+        let priced = ApiOrder { lmt_price: 2.5, ..peg("PEGSURFVOL", 1.0) };
+        assert!(matches!(ClientCore::order_kind(&ClientCore::with_canonical_order_type(&priced, false)),
+            Ok(OrderKind::Volatility { peg: b'S', price, .. }) if price == crate::api::types::price_from_f64(2.5)));
+        let plain = ApiOrder { lmt_price: 2.5, ..vol(2) };
+        assert!(matches!(ClientCore::order_kind(&plain), Ok(OrderKind::Volatility { peg: 0, price: 0, .. })), "VOL ignores the limit price");
+        // The hedge's type.
+        assert_eq!(with(&|o| o.delta_neutral_order_type = "STP".into()), cause("Delta hedge order type is not allowed."));
+        assert_eq!(with(&|o| { o.delta_neutral_order_type = "LMT".into(); o.delta_neutral_aux_price = 1.0; }),
+            cause("Delta hedge order type requires that no delta hedge aux price be specified."));
+        assert_eq!(with(&|o| { o.delta_neutral_order_type = "REL".into(); o.delta_neutral_aux_price = 0.05; }), None);
+        assert_eq!(with(&|o| o.delta_neutral_order_type = "NOPE".into()), None, "a name that is no type is none");
+        // The fields of the volatility types on another type.
+        let other = |f: &dyn Fn(&mut ApiOrder)| { let mut o = lmt(1.0); f(&mut o); ClientCore::volatility_type_refusal(&o, None) };
+        assert_eq!(other(&|o| o.continuous_update = true), cause("Cannot set VOL attribute on non-VOL order."));
+        assert_eq!(other(&|o| o.stock_range_lower = 1.0), cause("Can only set stock range attribute on VOL or RELATIVE_TO_STOCK order."));
+        assert_eq!(other(&|o| o.volatility = 30.0), no_vol);
+        assert_eq!(other(&|o| o.volatility_type = 2), cause("Volatility Type must be 1 or 2 for VOL orders.  Do not set it for other order types."));
+        assert_eq!(other(&|o| o.reference_price_type = 1),
+            cause("Reference Price Type must be 1 or 2 for volatility order management.  Do not set it for non-VOL orders."));
+        let mut peg_stk = lmt(1.0);
+        peg_stk.order_type = "PEG STK".into();
+        peg_stk.stock_range_lower = 1.0;
+        assert_eq!(ClientCore::volatility_type_refusal(&peg_stk, None), None, "a pegged-to-stock order takes a stock range");
+        // A short sale's slot rules come between the hedge's slot and the
+        // time in force, as the reference.
+        let short = ApiOrder { action: "SSHORT".into(), short_sale_slot: 3, delta_neutral_order_type: "LMT".into(), tif: "GTC".into(), ..vol(2) };
+        assert_eq!(ClientCore::volatility_type_refusal(&short, Some(("U123", true, false))),
+            cause("Short sale slot value must be 1 (broker holds shares) or 2 (delivered from elsewhere)"));
+        assert_eq!(ClientCore::volatility_type_refusal(&short, None), Some((10052, "Invalid time in force".to_string())));
     }
 
     // ibx#614 (the reference 10.51, paper, 16/10/2026): the reading of a
@@ -11243,7 +11871,7 @@ mod tests {
     #[test]
     fn a_good_after_time_is_read_and_shown_as_the_reference() {
         use crate::config::good_after_dated;
-        let today = jiff::Timestamp::now().to_zoned(jiff::tz::TimeZone::get("Europe/Paris").unwrap()).date().strftime("%Y%m%d").to_string();
+        let today = jiff::Timestamp::now().to_zoned(crate::config::time_zone("Europe/Paris").unwrap()).date().strftime("%Y%m%d").to_string();
         assert_eq!(good_after_dated("16:00:00", "Europe/Paris"), Some((format!("{today} 16:00:00 Europe/Paris"), true)));
         assert_eq!(good_after_dated("20261012 16:00:00", "Europe/Paris"), Some(("20261012 16:00:00 Europe/Paris".to_string(), true)));
         assert_eq!(good_after_dated("20261012 10:00:00 US/Eastern", "Europe/Paris"), Some(("20261012 10:00:00 US/Eastern".to_string(), false)));
@@ -11911,6 +12539,332 @@ mod session_tests {
         assert_eq!(core.execution_contract(&shared, 7, bag, "ARCA").exchange, "SMART");
     }
 
+    // The reference 10.51, paper, regular hours 12/11/2026 (the fills of
+    // AAPL orders placed by conId alone): the execution's contract shows
+    // its symbol, type and currency too.
+    #[test]
+    fn the_contract_of_an_execution_of_an_order_placed_by_con_id() {
+        let (core, shared) = (ClientCore::new(), SharedState::new());
+        shared.reference.cache_contract(265598, ApiContract {
+            con_id: 265598, symbol: "AAPL".into(), sec_type: "STK".into(), exchange: "SMART".into(),
+            currency: "USD".into(), local_symbol: "AAPL".into(), trading_class: "NMS".into(), ..Default::default()
+        });
+        let placed = ApiContract { con_id: 265598, exchange: "SMART".into(), ..Default::default() };
+        let shown = core.execution_contract(&shared, 7, placed, "ARCA");
+        assert_eq!((shown.symbol.as_str(), shown.sec_type.as_str(), shown.currency.as_str(), shown.local_symbol.as_str(),
+            shown.trading_class.as_str(), shown.exchange.as_str()), ("AAPL", "STK", "USD", "AAPL", "NMS", "ARCA"));
+    }
+
+    // The reference 10.51, paper, regular hours 12/11/2026 (SPY, sold on
+    // another venue earlier that day, in a position row of a later process:
+    // ARCA and its trading class): a contract known from a trade report of
+    // the day shows, in its position row, the primary exchange and trading
+    // class of the portfolio's lookup, not the venue of the trade.
+    #[test]
+    fn the_position_row_of_a_contract_known_from_a_trade_report() {
+        let (core, shared) = (ClientCore::new(), SharedState::new());
+        shared.reference.cache_contract(756733, ApiContract {
+            con_id: 756733, symbol: "SPY".into(), sec_type: "STK".into(), exchange: "BYX".into(),
+            currency: "USD".into(), local_symbol: "SPY".into(), ..Default::default()
+        });
+        let before = core.position_contract(756733, &shared);
+        assert_eq!((before.exchange.as_str(), before.trading_class.as_str()), ("BYX", ""));
+        shared.reference.note_position_venue(756733, "ARCA", "SPY");
+        let row = core.position_contract(756733, &shared);
+        assert_eq!((row.exchange.as_str(), row.trading_class.as_str(), row.primary_exchange.as_str()), ("ARCA", "SPY", ""));
+    }
+
+    // ibx#751 (the reference 10.51, paper, regular hours 12/11/2026): a
+    // scale order's openOrder shows the quantity the server's reports give
+    // (an order of 2 with 4, 3 and 5), its profit taker's the quantity and
+    // the price the server moved it to; any other order keeps its own.
+    #[test]
+    fn a_scale_order_and_its_profit_taker_show_the_servers_quantity_and_price() {
+        let reported = ApiOrder { total_quantity: 4.0, lmt_price: 355.63, ..Default::default() };
+        let mut parent = ApiOrder { total_quantity: 2.0, total_quantity_text: "2".into(), lmt_price: 355.61, scale_init_level_size: 1, ..Default::default() };
+        reported_scale_quantity(&mut parent, Some(&reported), false);
+        assert_eq!((parent.total_quantity, parent.total_quantity_text.as_str(), parent.lmt_price), (4.0, "", 355.61));
+        let mut child = ApiOrder { total_quantity: 2.0, lmt_price: 355.65, parent_id: 7, ..Default::default() };
+        reported_scale_quantity(&mut child, Some(&reported), true);
+        assert_eq!((child.total_quantity, child.lmt_price), (4.0, 355.63));
+        let mut plain = ApiOrder { total_quantity: 2.0, total_quantity_text: "2".into(), lmt_price: 355.61, ..Default::default() };
+        reported_scale_quantity(&mut plain, Some(&reported), false);
+        assert_eq!((plain.total_quantity, plain.total_quantity_text.as_str(), plain.lmt_price), (2.0, "2", 355.61));
+    }
+
+    // The reference 10.51 (paper, 13/11/2026): the time of an execution
+    // and of a finished order is in the zone of the contract's trading
+    // hours, MET for BMW on IBIS, US/Eastern for AAPL.
+    #[test]
+    fn an_execution_time_is_written_in_the_zone_of_its_contract() {
+        assert_eq!(exec_time_rezoned("20261113 09:41:53 US/Eastern", "MET").as_deref(), Some("20261113 15:41:53 MET"));
+        assert_eq!(exec_time_rezoned("20261113 09:41:53 US/Eastern", "US/Eastern"), None);
+        assert_eq!(exec_time_rezoned("20261113 09:41:53 US/Eastern", ""), None);
+        assert_eq!(exec_time_rezoned("not a time", "MET"), None);
+        let (core, shared) = (ClientCore::new(), SharedState::new());
+        shared.reference.cache_time_zone_id(14094, "MET");
+        let mut time = "20261113 09:41:53 US/Eastern".to_string();
+        core.execution_time_in_zone(&shared, 14094, &mut time);
+        assert_eq!(time, "20261113 15:41:53 MET");
+        core.execution_time_in_zone(&shared, 265598, &mut time);
+        assert_eq!(time, "20261113 15:41:53 MET", "a contract whose zone is not known keeps its time");
+    }
+
+    // The reference 10.51, paper, regular hours 13/11/2026 (two runs of 31
+    // and 24 orders that cannot fill, each listed 4 s later): what a
+    // stock order shows until a report of the server gives it as held, and
+    // what the listing shows.
+    fn view_test_order(core: &ClientCore, id: OrderId, sec_type: &str, order: ApiOrder) {
+        let contract = ApiContract { con_id: 8894, symbol: "KO".into(), sec_type: sec_type.into(), exchange: "SMART".into(), currency: "USD".into(), ..Default::default() };
+        core.track_order(id, contract, order, 3);
+        core.update_order_status(id, "PreSubmitted", 0.0, 1.0);
+    }
+
+    /// A report of the server for the order: the first one (not held) or a
+    /// later one (held: no compete values).
+    fn view_test_report(shared: &SharedState, id: OrderId, order: &ApiOrder, held: bool) {
+        let mut reported = order.clone();
+        (reported.min_compete_size, reported.compete_against_best_offset) = if held { (i32::MAX, f64::MAX) } else { (100, 0.02) };
+        if held {
+            shared.orders.note_held(id);
+        }
+        shared.orders.push_order_info(id, crate::bridge::RichOrderInfo {
+            contract: ApiContract { con_id: 8894, ..Default::default() }, order: reported,
+            parent_id_known: true, report_time: None, report_revision: None,
+            order_state: Default::default(), last_exec: Default::default(),
+        });
+    }
+
+    fn shown(core: &ClientCore, shared: &SharedState, id: OrderId) -> (f64, f64, f64, i32) {
+        let o = core.order_view(id, shared, "PreSubmitted").unwrap().order;
+        (o.lmt_price, o.aux_price, o.trail_stop_price, o.min_compete_size)
+    }
+
+    #[test]
+    fn a_stock_stop_shows_its_stop_plus_three_cents_until_held() {
+        let (core, shared) = (ClientCore::new(), SharedState::new());
+        let stop = |aux: f64| ApiOrder { action: "BUY".into(), order_type: "STP".into(), total_quantity: 1.0, aux_price: aux, tif: "DAY".into(), ..Default::default() };
+        // Before any report, and after the first one: the limit, the
+        // compete values; the listing is the same view.
+        view_test_order(&core, 31, "STK", stop(321.7));
+        assert_eq!(shown(&core, &shared, 31), (321.7 + 0.03, 321.7, 321.7, 100));
+        view_test_report(&shared, 31, &stop(321.7), false);
+        assert_eq!(shown(&core, &shared, 31), (321.72999999999996, 321.7, 321.7, 100));
+        let listed = core.open_orders_listing(&shared, OpenOrdersRequest::Open);
+        let o = &listed.iter().find(|(id, ..)| *id == 31).expect("listed").1.order;
+        assert_eq!((o.lmt_price, o.trail_stop_price, o.min_compete_size, o.compete_against_best_offset), (321.72999999999996, 321.7, 100, 0.02));
+        // Held: as the server has it; the openOrder of the report written
+        // before shows the order as it was then, also when it is given
+        // after the next report came.
+        shared.orders.push_order_error(31, 2109, "a report written before".into());
+        view_test_report(&shared, 31, &stop(321.7), true);
+        assert_eq!(shown(&core, &shared, 31), (0.0, 321.7, 321.7, i32::MAX));
+        let since = shared.orders.held_since(31).expect("held");
+        assert!(since > 0);
+        let at = |count: u64| {
+            let o = core.order_view_at(31, &shared, "PreSubmitted", Some(count)).unwrap().order;
+            (o.lmt_price, o.min_compete_size)
+        };
+        assert_eq!(at(since - 1), (321.72999999999996, 100));
+        assert_eq!(at(since), (0.0, i32::MAX));
+        // Modified before it is held: no limit, the compete values stay.
+        view_test_order(&core, 32, "STK", stop(900.0));
+        view_test_report(&shared, 32, &stop(900.0), false);
+        assert_eq!(shown(&core, &shared, 32).0, 900.03);
+        view_test_order(&core, 32, "STK", stop(901.0));
+        assert_eq!(shown(&core, &shared, 32), (0.0, 901.0, 901.0, 100));
+        // A future's and a currency pair's stop: neither.
+        for (id, sec_type) in [(33, "FUT"), (34, "CASH")] {
+            view_test_order(&core, id, sec_type, stop(20000.0));
+            view_test_report(&shared, id, &stop(20000.0), false);
+            assert_eq!(shown(&core, &shared, id), (0.0, 20000.0, 20000.0, i32::MAX), "{sec_type}");
+        }
+        // A stop placed with a limit price of its own keeps it.
+        view_test_order(&core, 35, "STK", ApiOrder { lmt_price: 5.0, ..stop(30.0) });
+        assert_eq!(shown(&core, &shared, 35).0, 5.0);
+    }
+
+    #[test]
+    fn a_touched_or_trailing_stock_order_shows_the_midpoint_until_held() {
+        let (core, shared) = (ClientCore::new(), SharedState::new());
+        let order = |kind: &str, aux: f64| ApiOrder { action: "SELL".into(), order_type: kind.into(), total_quantity: 1.0, aux_price: aux, tif: "DAY".into(), ..Default::default() };
+        // No quote of the contract: nothing.
+        view_test_order(&core, 41, "STK", order("MIT", 900.0));
+        view_test_order(&core, 42, "STK", order("TRAIL", 40.0));
+        assert_eq!(shown(&core, &shared, 41), (0.0, 900.0, 900.0, 100));
+        assert_eq!(shown(&core, &shared, 42), (0.0, 40.0, f64::MAX, 100));
+        // A quote of the contract without a running request: nothing.
+        let price = |p: f64| (p * PRICE_SCALE_F).round() as Price;
+        shared.market.push_quote(3, &crate::types::Quote { bid: price(750.03), ask: price(750.06), ..Default::default() });
+        assert_eq!(shown(&core, &shared, 41).0, 0.0);
+        // Its quotes running: the midpoint, rounded half up to the cent.
+        core.con_id_to_instrument.lock().unwrap().insert(8894, 3);
+        core.instrument_to_req.lock().unwrap().insert(3, vec![9301]);
+        shared.market.push_quote(3, &crate::types::Quote { bid: price(750.03), ask: price(750.06), last: price(750.059), ..Default::default() });
+        assert_eq!(shown(&core, &shared, 41).0, 750.05);
+        assert_eq!(shown(&core, &shared, 42).0, 750.05);
+        shared.market.push_quote(3, &crate::types::Quote { bid: price(749.93), ask: price(749.95), last: price(749.95), ..Default::default() });
+        assert_eq!(shown(&core, &shared, 41).0, 749.94);
+        // A trailing order placed with its stop: the stop + 0.03.
+        view_test_order(&core, 43, "STK", ApiOrder { trail_stop_price: 20.0, ..order("TRAIL", 40.0) });
+        assert_eq!(shown(&core, &shared, 43), (20.03, 40.0, 20.0, 100));
+        // Held: none of it.
+        for id in [41, 42, 43] {
+            let kind = if id == 41 { "MIT" } else { "TRAIL" };
+            view_test_report(&shared, id, &order(kind, 40.0), true);
+            assert_eq!(shown(&core, &shared, id).0, 0.0, "{id}");
+        }
+        // One side of the quote alone: nothing.
+        view_test_order(&core, 44, "STK", order("MIT", 900.0));
+        shared.market.push_quote(3, &crate::types::Quote { bid: price(749.93), ..Default::default() });
+        assert_eq!(shown(&core, &shared, 44).0, 0.0);
+    }
+
+    #[test]
+    fn the_trail_stop_price_shown_by_order_type() {
+        let (core, shared) = (ClientCore::new(), SharedState::new());
+        let order = |kind: &str, lmt: f64, aux: f64| ApiOrder { action: "BUY".into(), order_type: kind.into(), total_quantity: 1.0,
+            lmt_price: lmt, aux_price: aux, tif: "DAY".into(), ..Default::default() };
+        let unset = f64::MAX;
+        // (type, limit, aux) gives (aux shown, trail stop shown).
+        let cases: [(&str, f64, f64, f64, f64); 12] = [
+            ("LMT", 30.0, unset, 0.0, 31.0),
+            ("LMT", 30.0, 2.0, 0.0, 31.0),
+            ("LOC", 30.0, unset, 0.0, 31.0),
+            ("MIDPRICE", 30.0, unset, 0.0, 31.0),
+            ("STP LMT", 501.0, 500.0, 500.0, 500.0),
+            ("MIT", unset, 500.0, 500.0, 500.0),
+            ("LIT", 29.0, 30.0, 30.0, 30.0),
+            ("REL", 30.0, 0.01, 0.01, 0.01),
+            ("REL", 30.0, unset, 0.0, 31.0),
+            ("RPI", 100.0, unset, 0.0, 101.0),
+            ("RPI", 900.0, 0.02, 0.02, 0.02),
+            ("MOC", unset, unset, 0.0, unset),
+        ];
+        for (k, (kind, lmt, aux, aux_shown, stop_shown)) in cases.into_iter().enumerate() {
+            let id = 50 + k as OrderId;
+            view_test_order(&core, id, "STK", order(kind, lmt, aux));
+            view_test_report(&shared, id, &order(kind, lmt, aux), true);
+            let (_, a, s, _) = shown(&core, &shared, id);
+            assert_eq!((a, s), (aux_shown, stop_shown), "{kind} {lmt} {aux}");
+        }
+        // After a modify: a limit-type order shows none, a trigger-type
+        // order its new auxPrice, a touched order the one it was placed with.
+        for (id, kind, lmt, aux, stop_shown) in [(70, "MIDPRICE", 29.0, unset, unset), (71, "LMT", 29.0, 2.0, unset),
+            (72, "STP LMT", 901.0, 899.0, 899.0), (73, "REL", 30.0, 0.02, 0.02), (74, "MIT", unset, 901.0, 900.0)]
+        {
+            let first = if kind == "MIT" { 900.0 } else { aux };
+            view_test_order(&core, id, "STK", order(kind, if lmt == unset { unset } else { lmt + 1.0 }, first));
+            view_test_report(&shared, id, &order(kind, lmt, first), true);
+            let _ = shown(&core, &shared, id);
+            view_test_order(&core, id, "STK", order(kind, lmt, aux));
+            let (_, a, s, _) = shown(&core, &shared, id);
+            assert_eq!(s, stop_shown, "{kind} modified");
+            if kind == "MIT" { assert_eq!(a, 901.0); }
+        }
+    }
+
+    #[test]
+    fn a_combo_order_shows_no_compete_values() {
+        let (core, shared) = (ClientCore::new(), SharedState::new());
+        let order = ApiOrder { action: "BUY".into(), order_type: "LMT".into(), total_quantity: 1.0, lmt_price: 20.0, tif: "DAY".into(), ..Default::default() };
+        let contract = ApiContract { symbol: "QQQ,SPY".into(), sec_type: "BAG".into(), exchange: "SMART".into(), currency: "USD".into(), ..Default::default() };
+        core.track_order(81, contract, order.clone(), 4);
+        core.update_order_status(81, "Inactive", 0.0, 1.0);
+        let o = core.order_view(81, &shared, "Inactive").unwrap().order;
+        assert_eq!((o.min_compete_size, o.compete_against_best_offset, o.trail_stop_price), (i32::MAX, f64::MAX, 21.0));
+        view_test_report(&shared, 81, &order, false);
+        let o = core.order_view(81, &shared, "Inactive").unwrap().order;
+        assert_eq!((o.min_compete_size, o.compete_against_best_offset), (i32::MAX, f64::MAX));
+    }
+
+    // ibx#767 (the reference 10.51, paper, regular hours, 23/11/2026): the
+    // price management flag shown is the client's value when it gave one
+    // (a combo placed with it on and refused shows 1, its report 0), else
+    // the order's reports.
+    #[test]
+    fn the_price_management_flag_shown_is_the_clients_value_when_given() {
+        let reported = ApiOrder { use_price_mgmt_algo: 0, ..Default::default() };
+        let mut on = ApiOrder { use_price_mgmt_algo: 1, ..Default::default() };
+        reported_price_mgmt(&mut on, Some(&reported));
+        assert_eq!(on.use_price_mgmt_algo, 1);
+        let mut off = ApiOrder { use_price_mgmt_algo: 0, ..Default::default() };
+        reported_price_mgmt(&mut off, Some(&ApiOrder { use_price_mgmt_algo: 1, ..Default::default() }));
+        assert_eq!(off.use_price_mgmt_algo, 0);
+        let mut unset = ApiOrder { use_price_mgmt_algo: i32::MAX, ..Default::default() };
+        reported_price_mgmt(&mut unset, Some(&ApiOrder { use_price_mgmt_algo: 1, ..Default::default() }));
+        assert_eq!(unset.use_price_mgmt_algo, 1, "unset: the reports");
+        let mut unset = ApiOrder { use_price_mgmt_algo: i32::MAX, ..Default::default() };
+        reported_price_mgmt(&mut unset, None);
+        assert_eq!(unset.use_price_mgmt_algo, 0);
+    }
+
+    // ibx#751 (the reference 10.51, paper, 13/11/2026, regular hours): a
+    // scale order placed with a price adjustment shows it while it works,
+    // and not once it is filled.
+    #[test]
+    fn a_filled_scale_order_shows_no_price_adjustment() {
+        let (core, shared) = (ClientCore::new(), SharedState::new());
+        let contract = ApiContract { con_id: 265598, symbol: "AAPL".into(), sec_type: "STK".into(), exchange: "SMART".into(), currency: "USD".into(), ..Default::default() };
+        let order = ApiOrder { action: "BUY".into(), order_type: "LMT".into(), total_quantity: 3.0, lmt_price: 360.0, tif: "DAY".into(),
+            scale_init_level_size: 1, scale_subs_level_size: 1, scale_price_increment: 0.1, scale_price_adjust_value: 0.05,
+            scale_price_adjust_interval: 10, ..Default::default() };
+        core.track_order(22, contract, order, 0);
+        let adjustment = |status: &str| {
+            let o = core.order_view(22, &shared, status).unwrap().order;
+            (o.scale_price_adjust_value, o.scale_price_adjust_interval, o.scale_price_increment)
+        };
+        assert_eq!(adjustment("Submitted"), (0.05, 10, 0.1));
+        assert_eq!(adjustment("Filled"), (f64::MAX, i32::MAX, 0.1));
+    }
+
+    // ibx#751 (the reference 10.51, paper, 18/10/2026, market closed: a
+    // randomized scale order without auto-reset, whose profit taker the
+    // server refuses): once its profit taker is Inactive, the order's
+    // openOrder shows no profit offset.
+    #[test]
+    fn a_scale_order_whose_profit_taker_is_refused_shows_no_profit_offset() {
+        let (core, shared) = (ClientCore::new(), SharedState::new());
+        let contract = ApiContract { con_id: 265598, symbol: "AAPL".into(), sec_type: "STK".into(), exchange: "SMART".into(), currency: "USD".into(), ..Default::default() };
+        let order = ApiOrder { action: "BUY".into(), order_type: "LMT".into(), total_quantity: 2.0, lmt_price: 50.0, tif: "DAY".into(),
+            scale_init_level_size: 1, scale_subs_level_size: 1, scale_price_increment: 0.1, scale_profit_offset: 0.25, ..Default::default() };
+        let mut cmd = ClientCore::build_order_request(&order, 21, 0).unwrap();
+        core.scale_profit_child(&mut cmd, &contract, &order, 21, 0, 0);
+        core.track_order(21, contract, order, 0);
+        let offset = |core: &ClientCore| core.order_view(21, &shared, "PreSubmitted").unwrap().order.scale_profit_offset;
+        assert_eq!(offset(&core), 0.25);
+        assert!(core.order_view(-2, &shared, "Inactive").is_some(), "the profit taker's own view");
+        assert_eq!(offset(&core), f64::MAX);
+    }
+
+    // ibx#751 (the reference 10.51, paper: -2 to -6 on 18/10/2026, -7 then
+    // -8 in two processes on 12/11/2026; the server refused "Duplicate ID"
+    // a second -2 of the day, the first having traded): a profit taker's
+    // id starts at -2 and goes down, below the lowest negative id the
+    // server's reports of the session gave.
+    #[test]
+    fn a_profit_takers_id_goes_below_the_ids_of_the_day() {
+        let core = ClientCore::new();
+        let contract = ApiContract { con_id: 265598, symbol: "AAPL".into(), sec_type: "STK".into(), exchange: "SMART".into(), currency: "USD".into(), ..Default::default() };
+        let order = ApiOrder { action: "BUY".into(), order_type: "LMT".into(), total_quantity: 2.0, lmt_price: 355.63, tif: "DAY".into(),
+            scale_init_level_size: 1, scale_subs_level_size: 1, scale_price_increment: 0.02, scale_profit_offset: 0.02, ..Default::default() };
+        let child_of = |parent: OrderId, lowest: i64| {
+            let mut cmd = ClientCore::build_order_request(&order, parent, 0).unwrap();
+            core.scale_profit_child(&mut cmd, &contract, &order, parent, 0, lowest);
+            let ControlCommand::Order(mut req) = cmd else { panic!() };
+            req.new_order_attrs_mut().and_then(|a| a.scale.as_ref()).and_then(|s| s.profit_child_id)
+        };
+        assert_eq!(child_of(11, 0), Some(-2));
+        assert_eq!(child_of(12, 0), Some(-3));
+        assert_eq!(child_of(13, -8), Some(-9), "below the lowest id of the day");
+        assert_eq!(child_of(14, -8), Some(-10));
+        // An order without a profit offset has no child and takes no id.
+        let plain = ApiOrder { scale_profit_offset: f64::MAX, ..order.clone() };
+        let mut cmd = ClientCore::build_order_request(&plain, 15, 0).unwrap();
+        core.scale_profit_child(&mut cmd, &contract, &plain, 15, 0, -8);
+        assert_eq!(child_of(16, -8), Some(-11));
+    }
+
 
     // ibx#426, ibx#602: the level the reference 10.51 answers a current
     // client.
@@ -11975,7 +12929,7 @@ mod session_tests {
     // ibx#426: `yyyyMMdd HH:mm:ss {zone}`, local time.
     #[test]
     fn connection_time_in_the_reference_form() {
-        let tz = jiff::tz::TimeZone::get("Europe/Paris").unwrap();
+        let tz = crate::config::time_zone("Europe/Paris").unwrap();
         let at = jiff::civil::date(2026, 5, 9).at(21, 3, 19, 0).to_zoned(tz).unwrap();
         assert_eq!(connection_time(&at, "Europe/Paris"), "20260509 21:03:19 Europe/Paris");
         let now = connection_time_now();

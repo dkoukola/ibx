@@ -141,7 +141,7 @@ impl EClient {
                         wrapper.error(self.shared.orders.api_order_id(order_id), code, &msg, "");
                     }
                 }
-                Kind::order_reports => self.deliver_order_reports(wrapper, run(&mut ib.order_reports, until), &mut reported),
+                Kind::order_reports => self.deliver_order_reports(wrapper, crate::client_core::inbox::run_counted(&mut ib.order_reports, until), &mut reported),
                 Kind::what_if_responses => self.deliver_what_ifs(wrapper, run(&mut ib.what_if_responses, until)),
                 // The server's finished orders of the day, then the end
                 // (ibx#695).
@@ -149,8 +149,9 @@ impl EClient {
                     for row in run(&mut ib.completed_orders, until) {
                         match row {
                             Some(row) => {
-                                let (contract, mut order, state) = *row;
+                                let (contract, mut order, mut state) = *row;
                                 crate::client_core::reported_unset_values(&mut order);
+                                self.core.time_as_set(&mut state.completed_time, false);
                                 wrapper.completed_order(&contract, &order, &state);
                             }
                             None => wrapper.completed_orders_end(),
@@ -345,10 +346,11 @@ impl EClient {
             let shown = self.shared.orders.api_order_id(fill.order_id);
             exec.order_id = shown;
             // The contract in full, on the exchange of the execution (ibx#543).
-            let c = self.core.execution_contract(&self.shared, fill.order_id, c, &exec.exchange);
+            let c = fill_exec.contract.as_deref().cloned().unwrap_or(c);
+            let mut c = self.core.execution_contract(&self.shared, fill.order_id, c, &exec.exchange);
+            // Its time in the zone of its contract.
+            self.core.execution_time_in_zone(&self.shared, c.con_id, &mut exec.time);
             // A combo's report shows the combo or the leg (ibx#470).
-            let mut c = c;
-            if let Some(contract) = &fill_exec.contract { c = (**contract).clone(); }
             ClientCore::apply_combo_exec(&fill_exec, &mut c, &mut exec);
             // Finished before its callbacks: a modify made from them gets
             // 104 (ibx#544).
@@ -461,17 +463,17 @@ impl EClient {
     /// the order and its status once more (ibx#486; every four-leg
     /// recording of 26/09 to 02/10/2026). The 201 of an order the
     /// redirect precaution discarded (Cancelled) does not.
-    fn deliver_order_reports(&self, wrapper: &mut impl Wrapper, reports: impl IntoIterator<Item = OrderReport>, reported: &mut HashMap<OrderId, OrderUpdate>) {
-        for report in reports {
+    fn deliver_order_reports(&self, wrapper: &mut impl Wrapper, reports: impl IntoIterator<Item = (u64, OrderReport)>, reported: &mut HashMap<OrderId, OrderUpdate>) {
+        for (at, report) in reports {
             match report {
                 OrderReport::Update(update) => {
-                    self.report_order_update(wrapper, &update);
+                    self.report_order_update(wrapper, &update, at);
                     reported.insert(update.order_id, update);
                 }
                 OrderReport::Notice(order_id, code, msg) => {
                     wrapper.error(self.shared.orders.api_order_id(order_id), code, &msg, "");
                     if let Some(update) = reported.get(&order_id).filter(|u| code == 201 && u.status != OrderStatus::Cancelled) {
-                        self.report_order_update(wrapper, update);
+                        self.report_order_update(wrapper, update, at);
                     }
                 }
             }
@@ -525,11 +527,11 @@ impl EClient {
 
     /// openOrder (not for a cancel) and orderStatus of an order update
     /// (ibx#473).
-    fn report_order_update(&self, wrapper: &mut impl Wrapper, update: &OrderUpdate) {
+    fn report_order_update(&self, wrapper: &mut impl Wrapper, update: &OrderUpdate, at: u64) {
         let status = order_status_str(update.status);
         let filled_f = update.filled_qty_fixed as f64 / QTY_SCALE_F;
         let remaining_f = update.remaining_qty_fixed as f64 / QTY_SCALE_F;
-        let view = self.core.order_view(update.order_id, &self.shared, status);
+        let view = self.core.order_view_at(update.order_id, &self.shared, status, Some(at));
         let (last_fill_price, client_id) = view.as_ref().map(|v| (v.last_fill_price, v.client_id)).unwrap_or((0.0, 0));
         let why_held = self.core.why_held(status, view.as_ref().map_or("", |v| v.order.order_type.as_str()), update.parent_id);
         // A cancel, and an order that never left, give the status only.
@@ -740,7 +742,15 @@ impl EClient {
 
     /// Historical data → historical_data + historical_data_end
     fn deliver_historical_data(&self, wrapper: &mut impl Wrapper, items: impl IntoIterator<Item = (ReqId, HistoricalResponse)>) {
-        for (req_id, response) in items {
+        for (req_id, mut response) in items {
+            // The times in the zone of the session's setting (ibx#747).
+            if !self.core.times_as_placed() {
+                for bar in &mut response.bars {
+                    self.core.time_as_set(&mut bar.time, false);
+                }
+                self.core.time_as_set(&mut response.start, false);
+                self.core.time_as_set(&mut response.end, false);
+            }
             for bar in &response.bars {
                 let bd = BarData {
                     date: bar.time.clone(),
@@ -763,7 +773,8 @@ impl EClient {
 
     /// keepUpToDate: the whole current bar each time (ibx#429).
     fn deliver_historical_updates(&self, wrapper: &mut impl Wrapper, items: impl IntoIterator<Item = (ReqId, HistoricalBar)>) {
-        for (req_id, bar) in items {
+        for (req_id, mut bar) in items {
+            self.core.time_as_set(&mut bar.time, false);
             let bd = BarData {
                 date: bar.time,
                 open: bar.open,
@@ -832,6 +843,9 @@ impl EClient {
         for (req_id, result) in items {
             for (rank, entry) in result.entries.iter().enumerate() {
                 let mut contract = Contract { con_id: entry.con_id, ..Default::default() };
+                // The row's market name is its trading class (the reference
+                // 10.51, paper, 13/11/2026: "SCM" for both).
+                let mut market_name = String::new();
                 if let Some(ac) = self.core.get_contract(entry.con_id, &self.shared) {
                     contract.symbol = ac.symbol;
                     contract.sec_type = ac.sec_type;
@@ -839,9 +853,11 @@ impl EClient {
                     contract.currency = ac.currency;
                     contract.local_symbol = ac.local_symbol;
                     contract.primary_exchange = ac.primary_exchange;
+                    market_name = ac.trading_class.clone();
+                    contract.strike = ac.strike;
                     contract.trading_class = ac.trading_class;
                 }
-                let details = ContractDetails { contract, ..Default::default() };
+                let details = ContractDetails { contract, market_name, ..Default::default() };
                 wrapper.scanner_data(req_id, rank as i32, &details,
                     &entry.distance, &entry.benchmark, &entry.projection, &entry.legs);
             }
@@ -945,7 +961,7 @@ impl EClient {
                 if !self.account_snapshot_current(&batch.request) {
                     return;
                 }
-                wrapper.update_account_value(&field.key, &field.value, &field.currency, &self.account_id);
+                wrapper.update_account_value(&field.key, &self.core.account_value_as_set(&field.value), &field.currency, &self.account_id);
             }
             if !self.account_snapshot_current(&batch.request) {
                 return;
@@ -989,7 +1005,7 @@ impl EClient {
         for batch in self.core.prepare_account_summary(&self.shared) {
             let account = batch.account.as_deref().unwrap_or(&self.account_id);
             for row in &batch.rows {
-                wrapper.account_summary(batch.req_id, account, &row.key, &row.value, &row.currency);
+                wrapper.account_summary(batch.req_id, account, &row.key, &self.core.account_value_as_set(&row.value), &row.currency);
             }
             if batch.end {
                 wrapper.account_summary_end(batch.req_id);

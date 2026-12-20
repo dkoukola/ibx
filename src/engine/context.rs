@@ -104,6 +104,8 @@ pub(crate) const CANCELLED_ORDER_KEPT: std::time::Duration = std::time::Duration
 
 /// How long the reference keeps a filled order in its book (ibx#551).
 pub(crate) const FILLED_ORDER_KEPT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Filled orders kept for a print that comes after their Filled report (ibx#765).
+const AWAITING_PRINT_MAX: usize = 64;
 
 /// The table size of a `java.util.HashMap` that held `peak` entries: 16,
 /// doubled each time the entries pass three quarters of it; it never
@@ -228,6 +230,11 @@ pub struct Context {
     /// Orders gone for good since the order connection last looked: the
     /// records it keeps for them are dropped there (ibx#700).
     pub(crate) purged_orders: Vec<OrderId>,
+    /// Filled orders whose Filled report came before their last print
+    /// (ibx#765): the order as it was, the quantity not printed yet, and
+    /// whether its reports go to this client. The print that follows is a
+    /// fill of the order, not of an unknown one.
+    awaiting_print: std::collections::VecDeque<(OrderId, Order, Qty, bool)>,
     /// The server's order id (the id part of the ClOrdID) of each order
     /// held under another key, to that key: the orders of this session,
     /// kept under their API order id (ibx#466), and the orders of an
@@ -254,10 +261,18 @@ pub struct Context {
     pub(crate) trail_limit_reported: HashMap<OrderId, TrailLimitReported>,
     /// The scale orders whose auto-reset a report gave (ibx#751).
     pub(crate) scale_reset_reported: std::collections::HashSet<OrderId>,
+    /// What a scale order that started again has to fill in all, when more
+    /// than its quantity: filled plus left, as its last report gave them
+    /// (ibx#751).
+    pub(crate) scale_totals: HashMap<OrderId, crate::types::Qty>,
     /// Orders sent with the price management flag: a report that leaves
     /// it out before any other (a refusal) shows the order as sent
     /// (ibx#605).
     pub(crate) price_mgmt_sent: std::collections::HashSet<OrderId>,
+    /// The new orders of this session whose flag was decided when they
+    /// were written (sent or not): their reports show that decision, not
+    /// the server's echo (ibx#767).
+    pub(crate) price_mgmt_written: std::collections::HashSet<OrderId>,
     /// Orders a report gave as held: their compete values show
     /// unset from then on (ibx#605).
     pub(crate) compete_cleared: std::collections::HashSet<OrderId>,
@@ -386,6 +401,9 @@ pub struct Context {
     /// packed (`md_events::Increment`), kept from session level 222, whose
     /// last size and price are given in their steps (ibx#613).
     pub(crate) def_increments: HashMap<i64, (u64, u64)>,
+    /// The last price and size precisions of definitions just read, to
+    /// hand to the client (ibx#725).
+    pub(crate) precisions_due: Vec<(i64, Option<f64>, Option<f64>)>,
     /// The conIds whose increments came since the last publication to
     /// their market data slots (ibx#613).
     pub(crate) increments_due: Vec<i64>,
@@ -442,6 +460,11 @@ pub struct Context {
     /// they set, None when they set none (ibx#660). A type asked and not
     /// answered yet is in `presets_asked`.
     pub(crate) order_presets: HashMap<String, Option<String>>,
+    /// The limit price of each order preset that names one (ibx#673).
+    pub(crate) preset_limits: HashMap<String, crate::engine::hot_loop::order_builder::PresetLimit>,
+    /// The default order size of each order preset that gives one as an
+    /// amount of money (ibx#748).
+    pub(crate) preset_amounts: HashMap<String, f64>,
     pub(crate) presets_asked: std::collections::HashSet<String>,
     pub(crate) next_preset_request: u32,
     /// The order preset kinds the account has stored on the server, from
@@ -611,6 +634,7 @@ impl Context {
             modify_versions: HashMap::new(),
             last_clord: HashMap::new(),
             purged_orders: Vec::new(),
+            awaiting_print: std::collections::VecDeque::new(),
             recovered_keys: HashMap::new(),
             server_ids: HashMap::new(),
             recovered: std::collections::HashSet::new(),
@@ -619,7 +643,9 @@ impl Context {
             status_queries: std::collections::HashSet::new(),
             trail_limit_reported: HashMap::new(),
             scale_reset_reported: std::collections::HashSet::new(),
+            scale_totals: HashMap::new(),
             price_mgmt_sent: std::collections::HashSet::new(),
+            price_mgmt_written: std::collections::HashSet::new(),
             compete_cleared: std::collections::HashSet::new(),
             reported_stop: HashMap::new(),
             rth_types: HashMap::new(),
@@ -670,6 +696,7 @@ impl Context {
             mifid_orders: std::collections::HashMap::new(),
             round_lots: HashMap::new(),
             def_increments: HashMap::new(),
+            precisions_due: Vec::new(),
             increments_due: Vec::new(),
             order_lookup_filters: HashMap::new(),
             us_lots: std::collections::HashSet::new(),
@@ -685,6 +712,8 @@ impl Context {
             delayed_contracts: std::collections::HashSet::new(),
             algo_providers: Vec::new(),
             order_presets: HashMap::new(),
+            preset_limits: HashMap::new(),
+            preset_amounts: HashMap::new(),
             presets_asked: std::collections::HashSet::new(),
             next_preset_request: 3,
             presets_stored: None,
@@ -1936,6 +1965,36 @@ impl Context {
         if self.finished_orders.insert(order_id, status).is_none() {
             self.finished_order_ids.push_back(order_id);
             self.trim_finished();
+        }
+    }
+
+    /// An order ended Filled with `unprinted` of its quantity still to be
+    /// printed: kept for the prints that follow (ibx#765). Bounded: the
+    /// oldest goes past `AWAITING_PRINT_MAX`.
+    pub(crate) fn keep_for_print(&mut self, order: Order, unprinted: Qty, delivered: bool) {
+        if unprinted <= 0 {
+            return;
+        }
+        self.awaiting_print.retain(|(id, ..)| *id != order.order_id);
+        self.awaiting_print.push_back((order.order_id, order, unprinted, delivered));
+        while self.awaiting_print.len() > AWAITING_PRINT_MAX {
+            self.awaiting_print.pop_front();
+        }
+    }
+
+    /// The order and its delivery of a print still awaited (ibx#765).
+    pub(crate) fn awaiting_print(&self, order_id: OrderId) -> Option<(Order, bool)> {
+        self.awaiting_print.iter().find(|(id, ..)| *id == order_id).map(|(_, o, _, d)| (*o, *d))
+    }
+
+    /// `qty` of an awaited print came: the order is no longer kept once
+    /// all of it has (ibx#765).
+    pub(crate) fn printed(&mut self, order_id: OrderId, qty: Qty) {
+        if let Some(i) = self.awaiting_print.iter().position(|(id, ..)| *id == order_id) {
+            self.awaiting_print[i].2 -= qty;
+            if self.awaiting_print[i].2 <= 0 {
+                self.awaiting_print.remove(i);
+            }
         }
     }
 

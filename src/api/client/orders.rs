@@ -393,7 +393,7 @@ impl EClient {
         self.core.carry_kept_refusal(&mut cmd, order);
         // A scale order's profit taker (ibx#751).
         if !order.what_if {
-            self.core.scale_profit_child(&mut cmd, contract, order, oid, instrument);
+            self.core.scale_profit_child(&mut cmd, contract, order, oid, instrument, self.shared.orders.lowest_child_id());
         }
         self.core.cache_contract(contract.con_id, contract.clone());
         if order.what_if {
@@ -779,7 +779,7 @@ impl EClient {
     ) {
         // No lock is held during the callbacks (ibx#265). As the reference:
         // every execution, then the commission reports, then the end.
-        let execs = self.core.matching_executions(filter);
+        let execs = self.core.executions_for(filter, &self.shared);
         if !self.shared.orders.execution_history_matches(history) {
             if self.is_connected() {
                 self.core.queue_execution_request(req_id, filter);

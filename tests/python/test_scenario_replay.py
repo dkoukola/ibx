@@ -334,15 +334,6 @@ class Driver:
         return json.dumps(calls, default=str)
 
 
-def known(line):
-    """The known differences of the Rust order scenarios (tests/scenario_replay.rs
-    `known`): the first STP limit price."""
-    f = line.split("|")
-    if f[0] == "openOrder" and len(f) > 5 and "orderType=STP," in f[5]:
-        f[5] = ",".join("lmtPrice=-" if kv.startswith("lmtPrice=") else kv for kv in f[5].split(","))
-    return "|".join(f)
-
-
 def replay(name, **opts):
     w = Recorder()
     c = EClient(w)
@@ -350,7 +341,7 @@ def replay(name, **opts):
     return out
 
 
-def assert_same(out, keep=lambda l: True, mask=known):
+def assert_same(out, keep=lambda l: True, mask=lambda l: l):
     assert out["frame_error"] is None, out["frame_error"]
     assert out["not_made"] == [], out["not_made"]
     ours = [mask(l) for l in out["ours"] if keep(l)]
@@ -482,8 +473,8 @@ def test_fill_then_positions():
         return sorted(lines[:end]), lines[end:]
 
     assert out["frame_error"] is None, out["frame_error"]
-    ours_first, ours_rest = split([known(l) for l in out["ours"]])
-    theirs_first, theirs_rest = split([known(l) for l in out["theirs"]])
+    ours_first, ours_rest = split(list(out["ours"]))
+    theirs_first, theirs_rest = split(list(out["theirs"]))
     assert ours_first == theirs_first
     for k, (a, b) in enumerate(zip(ours_rest, theirs_rest)):
         assert a == b, f"callback {k}:\n  ours      {a}\n  reference {b}"
@@ -926,7 +917,7 @@ def test_cancel_during_the_first_orders_lookups(paced):
                  lookups_at_their_point=True, paced=paced)
     assert out["frame_error"] is None, out["frame_error"]
     assert out["frames_compared"] == 1
-    ours, theirs = [known(l) for l in out["ours"]], [known(l) for l in out["theirs"]]
+    ours, theirs = list(out["ours"]), list(out["theirs"])
     a, b = ours.index("positionEnd"), theirs.index("positionEnd")
     assert sorted(ours[:a]) == sorted(theirs[:b])
     same_lines(ours[a:], theirs[b:])
@@ -942,16 +933,15 @@ def test_pnl_first_request_of_the_session():
     assert out["ours"][0].split("|")[:5] == out["theirs"][0].split("|")[:5]
 
 # The same replayed on the recording's time, the client computing on it too
-# (ibx#515): one callback per computation, the first five callbacks equal to
-# the last digit; the next ones differ (ibx#757).
+# (ibx#515), its first computation as long after the request as the
+# reference's (ibx#757): the seventeen callbacks of the two requests equal to
+# the last digit. ibx gives one more, the first row alone at the second
+# computation (ibx#746), which the reference gave in 8 of 10 session starts
+# and not in this recording.
 def test_pnl_on_the_recordings_time():
     out = replay("gw1051/20261015/pnl_first_request", compare=["market_data"], skip_frame="dividends_cancel", paced=True)
     assert out["frame_error"] is None, out["frame_error"]
-    assert len(out["ours"]) == len(out["theirs"])
-    same_lines(out["ours"][:5], out["theirs"][:5])
-
-
-@pytest.mark.skip(reason="ibx#757: the P&L values from the fifth computation and those of the session start differ")
-def test_pnl_callbacks_in_full():
-    assert_same(replay("gw1051/20261015/pnl_first_request", compare=["market_data"], skip_frame="dividends_cancel",
-                       paced=True))
+    assert len(out["theirs"]) == 17
+    ours = list(out["ours"])
+    assert ours.pop(1) == "pnl|9003|-73.19997558593786|42.285724414062315|0"
+    same_lines(ours, out["theirs"])

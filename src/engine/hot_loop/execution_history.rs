@@ -1238,8 +1238,11 @@ mod tests {
             assert_eq!(context.position_fixed(instrument), QTY_SCALE / 2);
             assert_eq!(shared.portfolio.position_info(265598).unwrap().position_fixed, QTY_SCALE / 2);
             assert_eq!(shared.portfolio.money_since_seed(&shared.reference).get(&265598), Some(&Some(-50.0)));
-            assert_eq!(shared.orders.drain_fills_with_exec().len(), 1);
-            assert!(shared.orders.drain_untracked_executions().is_empty());
+            // A replay of an unknown order still books the execution but
+            // does not synthesize a working order or live callback.
+            let replayed = replay_flag == Some("Y");
+            assert_eq!(shared.orders.drain_fills_with_exec().len(), usize::from(!replayed));
+            assert_eq!(shared.orders.drain_untracked_executions().len(), usize::from(replayed));
             end(&mut ccp, &mut context, &shared);
             let rows = shared.orders.drain_execution_range_replies().pop().unwrap().result.unwrap();
             assert_eq!(rows.len(), usize::from(replay_flag != Some("Y")));
@@ -1267,8 +1270,9 @@ mod tests {
         let instrument = context.register_instrument(265598);
         deliver(&mut ccp, &mut context, &shared, &replay);
         assert_eq!(context.position_fixed(instrument), QTY_SCALE / 2);
-        assert_eq!(shared.orders.drain_fills_with_exec().len(), 1);
-        assert!(shared.orders.drain_untracked_executions().is_empty());
+        assert!(context.order(42).is_none());
+        assert!(shared.orders.drain_fills_with_exec().is_empty());
+        assert_eq!(shared.orders.drain_untracked_executions().len(), 1);
     }
 
     #[test]

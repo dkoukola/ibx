@@ -182,7 +182,7 @@ impl EClient {
         };
         // A scale order's profit taker (ibx#751).
         if !api_order.what_if {
-            self.core.scale_profit_child(&mut cmd, &child_contract, api_order, oid, instrument);
+            self.core.scale_profit_child(&mut cmd, &child_contract, api_order, oid, instrument, shared.orders.lowest_child_id());
         }
         built.push(cmd);
 
@@ -326,7 +326,7 @@ impl EClient {
             ClientCore::wait_order_replay(&shared);
             self.core.next_valid_id(&shared)
         });
-        self.wrapper.call_method1(py, "next_valid_id", (next_id,))?;
+        self.cb(py).call_method1(py, "next_valid_id", (next_id,))?;
         let _ = num_ids;
         Ok(())
     }
@@ -417,12 +417,12 @@ impl EClient {
         if let Some(result) = self.not_connected(req_id) { return result; }
         if !ClientCore::ids_fit("req_executions_range", &[req_id]) { return Ok(()); }
         if !crate::client_core::valid_completed_history_range(start, end) {
-            self.wrapper.call_method1(py, "error", (req_id, 321, "Invalid execution UTC history interval", ""))?;
+            self.cb(py).call_method1(py, "error", (req_id, 321, "Invalid execution UTC history interval", ""))?;
             return Ok(());
         }
         let shared = self.shared_state()?;
         let Some(connection) = shared.orders.execution_history_request() else {
-            self.wrapper.call_method1(py, "error", (req_id, 504, "Not connected", ""))?;
+            self.cb(py).call_method1(py, "error", (req_id, 504, "Not connected", ""))?;
             return Ok(());
         };
         let filter = if let Some(object) = exec_filter {
@@ -452,12 +452,12 @@ impl EClient {
     fn req_completed_orders_range(&self, py: Python<'_>, start: &str, end: &str, api_only: bool) -> PyResult<()> {
         if let Some(result) = self.not_connected(-1) { return result; }
         if !crate::client_core::valid_completed_history_range(start, end) {
-            self.wrapper.call_method1(py, "error", (-1, 321, "Invalid completed-order UTC history interval", ""))?;
+            self.cb(py).call_method1(py, "error", (-1, 321, "Invalid completed-order UTC history interval", ""))?;
             return Ok(());
         }
         let shared = self.shared_state()?;
         let Some(connection) = shared.orders.execution_history_request() else {
-            self.wrapper.call_method1(py, "error", (-1, 504, "Not connected", ""))?;
+            self.cb(py).call_method1(py, "error", (-1, 504, "Not connected", ""))?;
             return Ok(());
         };
         send_cmd(py, &self.tx()?, ControlCommand::RequestCompletedOrders {
@@ -493,7 +493,7 @@ impl EClient {
     ) -> PyResult<()> {
         // No lock is held during the callbacks (ibx#265). As the reference:
         // every execution, then the commission reports, then the end.
-        let execs = self.core.matching_executions(filter);
+        let execs = self.core.executions_for(filter, shared);
         if !shared.orders.execution_history_matches(history_id) {
             self.requeue_execution_if_current(shared, req_id, filter);
             return Ok(());
@@ -504,7 +504,7 @@ impl EClient {
             self.send_commission_report(py, cr)?;
         }
         if shared.orders.execution_history_matches(history_id) {
-            self.wrapper.call_method1(py, "exec_details_end", (req_id,))?;
+            self.cb(py).call_method1(py, "exec_details_end", (req_id,))?;
         } else {
             self.requeue_execution_if_current(shared, req_id, filter);
         }
@@ -518,7 +518,7 @@ impl EClient {
             let exec_obj = Execution::from_api(&se.execution);
             let exec_py = Py::new(py, exec_obj)?.into_any();
 
-            self.wrapper.call_method(
+            self.cb(py).call_method(
                 py, "exec_details",
                 (req_id, &c_py, &exec_py),
                 None,
@@ -555,14 +555,14 @@ impl EClient {
             // An order kept pending after a refusal: its status only
             // (ibx#682).
             if tracked.status != "ApiPending" {
-                self.wrapper.call_method(
+                self.cb(py).call_method(
                     py, "open_order",
                     (*order_id, &c_py, &o_py, &state_py),
                     None,
                 )?;
             }
             let why_held = self.core.why_held(&tracked.status, &tracked.order.order_type, tracked.order.parent_id);
-            self.wrapper.call_method(
+            self.cb(py).call_method(
                 py, "order_status",
                 (*order_id, tracked.status.as_str(), crate::python::compat::values::decimal_to_py(py, tracked.filled)?,
                  crate::python::compat::values::decimal_to_py(py, tracked.remaining)?,
@@ -571,7 +571,7 @@ impl EClient {
             )?;
         }
         if self.open_order_snapshot_current(shared, history) {
-            self.wrapper.call_method0(py, "open_order_end")?;
+            self.cb(py).call_method0(py, "open_order_end")?;
         } else {
             self.requeue_open_orders_if_current(shared, request);
         }
