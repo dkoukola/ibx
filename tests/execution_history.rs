@@ -20,6 +20,11 @@ fn gateway() -> Gateway {
     Gateway {
         account_id: "DUXXXXXXX".into(),
         managed_accounts: vec!["DUXXXXXXX".into()],
+        account_aliases: Vec::new(),
+        user_name: String::new(),
+        restart_login: false,
+        restart_token: None,
+        second_factor: Default::default(),
         use_ssl: true,
         ssl_farms: String::new(),
         session_token: Default::default(),
@@ -39,9 +44,13 @@ fn gateway() -> Gateway {
         super_user: false,
         omnibus: false,
         raw_smart_combo_con_ids: String::new(),
+        raw_algo_providers: String::new(),
         account_config: None,
         algo_definitions: Vec::new(),
         scale_us_lots: false,
+        volume_in_lots: false,
+        mifid2: false,
+        mifid_groups: String::new(),
         tick_by_tick_limit: 100,
         depth_limit: 3,
         user_book: false,
@@ -54,6 +63,9 @@ fn gateway() -> Gateway {
         ccp_sign_iv: Vec::new(),
         hmds_host: String::new(),
         hmds_farm: String::new(),
+        hmds_connected: false,
+        secdef_farm: String::new(),
+        secdef_host: String::new(),
         session_epoch: String::new(),
         farm_name: "fixture".into(),
         farm_host: String::new(),
@@ -530,6 +542,13 @@ fn gateway_position_snapshot_waits_for_buffered_account_image_even_when_empty() 
         assert_eq!(observed.ends, 0, "buffered bytes have not been decoded");
         engine.poll_auth_for_test();
         assert!(shared.portfolio.account_download_complete());
+        // U75 supplies only a conId. The client now waits for its definition
+        // before reporting positions (ibx#742); an empty image needs none.
+        if has_position {
+            shared.reference.cache_contract(265598, Contract {
+                con_id: 265598, symbol: "AAPL".into(), sec_type: "STK".into(), ..Default::default()
+            });
+        }
         client.process_msgs(&mut observed);
         assert_eq!(observed.ends, 1);
         assert_eq!(

@@ -163,6 +163,7 @@ fn recovered_perm_id_matches_recorded_status_and_cancel_version() {
     shared.orders.push_completed_history_reply(ibx::bridge::CompletedHistoryReply {
         connection: "fixture".into(),
         result: Ok(vec![shared.orders.get_order_info(1).unwrap()]),
+        lifecycle_reports: Vec::new(),
     });
     client.process_msgs(&mut observed);
     assert_eq!(observed.completed.len(), 1);

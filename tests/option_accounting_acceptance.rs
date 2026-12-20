@@ -48,7 +48,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crossbeam_channel::Sender;
+use ibx::engine::park::ControlSender;
 use ibx::api::client::{Contract, EClient};
 use ibx::api::types::{
     CommissionAndFeesReport, ContractDetails, Execution, ExecutionFilter, Order,
@@ -220,6 +220,7 @@ impl Credentials {
             ib_key_timeout_secs: ibx::auth::session::IB_KEY_DEFAULT_TIMEOUT_SECS,
             ib_key_token_sub_type: ibx::auth::session::IB_KEY_DEFAULT_TOKEN_SUB_TYPE.into(),
             code_provider: None,
+            restart_token_file: None,
         }
     }
 }
@@ -792,9 +793,9 @@ struct FreshSnapshot {
     execution_history: String,
     account_request: String,
     option_position_fixed: i64,
-    option_average_cost: i64,
+    option_average_cost: f64,
     underlying_position_fixed: i64,
-    underlying_average_cost: i64,
+    underlying_average_cost: f64,
 }
 
 #[derive(Clone)]
@@ -898,9 +899,9 @@ impl Plan {
                 "execution_history": image.execution_history,
                 "account_request": image.account_request,
                 "option_position_fixed_qty_scale": image.option_position_fixed.to_string(),
-                "option_average_cost_raw_price_scale": image.option_average_cost.to_string(),
+                "option_average_cost": image.option_average_cost.to_string(),
                 "underlying_position_fixed_qty_scale": image.underlying_position_fixed.to_string(),
-                "underlying_average_cost_raw_price_scale": image.underlying_average_cost.to_string(),
+                "underlying_average_cost": image.underlying_average_cost.to_string(),
                 "source": "SDK production parser on a completed physical-connection image; local subscription callbacks corroborated separately",
             }),
         );
@@ -1427,7 +1428,7 @@ impl Wrapper for Probe {
 
 struct Session {
     client: EClient,
-    control_tx: Sender<ControlCommand>,
+    control_tx: ControlSender,
     shared: Arc<SharedState>,
     execution_history: String,
     account_request: String,
@@ -1647,9 +1648,9 @@ fn connect_fresh(
             "execution_history": session.execution_history,
             "account_request": session.account_request,
             "option_position_fixed_qty_scale": option.position_fixed.to_string(),
-            "option_average_cost_raw_price_scale": option.avg_cost.to_string(),
+            "option_average_cost": option.avg_cost.to_string(),
             "underlying_position_fixed_qty_scale": underlying.position_fixed.to_string(),
-            "underlying_average_cost_raw_price_scale": underlying.avg_cost.to_string(),
+            "underlying_average_cost": underlying.avg_cost.to_string(),
             "callback_option_position_fixed_qty_scale": callback_option.to_string(),
             "callback_underlying_position_fixed_qty_scale": callback_underlying.to_string(),
             "account_rows_time_unix_seconds": account_rows.time_secs,
@@ -2337,7 +2338,7 @@ fn wait_post_fill_evidence(
                     "sdk_derived_fill_cash_after": derived_cash_after.to_string(),
                     "sdk_derived_fill_cash_delta": derived_cash_delta.to_string(),
                     "sdk_position_fixed_qty_scale": sdk.position_fixed.to_string(),
-                    "sdk_average_cost_raw_price_scale": sdk.avg_cost.to_string(),
+                    "sdk_average_cost": sdk.avg_cost.to_string(),
                     "sdk_average_cost_interpretation": "opaque raw broker value; no option unit normalization claimed",
                     "raw_portfolio": {
                         "native_session": raw.session,
