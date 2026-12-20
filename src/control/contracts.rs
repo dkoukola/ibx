@@ -1340,25 +1340,31 @@ fn day_text(date: jiff::civil::Date, sessions: &[Session], tz: &jiff::tz::TimeZo
         .join(";")
 }
 
-/// A day with a session that starts or ends before its own date
-///.
-fn starts_before(date: jiff::civil::Date, sessions: &[Session], tz: &jiff::tz::TimeZone) -> bool {
+/// Does an explicit session cover any part of this civil date?
+fn covers_day(date: jiff::civil::Date, sessions: &[Session], tz: &jiff::tz::TimeZone) -> bool {
     sessions.iter().any(|(start, end)| {
-        start.to_zoned(tz.clone()).date() < date || end.to_zoned(tz.clone()).date() < date
+        let until = end.to_zoned(tz.clone());
+        start.to_zoned(tz.clone()).date() <= date
+            && (date < until.date() || (date == until.date() && until.time() != jiff::civil::Time::MIN))
     })
 }
 
-/// An hours text of the API row, as the reference writes it: a closed day
-/// is left out when the next day is open and starts on an earlier date (its
-/// session covers the closed day); the first day keeps its place, empty
+/// A closed trade date is omitted when a later session covers it. An
+/// EARLY session can span Friday through Sunday under Monday's trade
+/// date, so the very next date can itself be closed. The first day keeps its place, empty
 /// (`;20261018:1700-...`: a future's trading hours on a Sunday, ibx#605;
 /// the reference 10.51, 18/10/2026, and the same form recorded on
 /// 26/04/2026 for a future and a currency pair).
 fn hours_text(days: &[(jiff::civil::Date, Vec<Session>)], tz: &jiff::tz::TimeZone) -> String {
     let mut out = String::new();
+    let mut open = days.iter().filter(|(_, s)| !s.is_empty()).peekable();
     for (i, (date, sessions)) in days.iter().enumerate() {
-        let covered = sessions.is_empty()
-            && days.get(i + 1).is_some_and(|(next_date, next)| !next.is_empty() && starts_before(*next_date, next, tz));
+        let covered = if sessions.is_empty() {
+            open.peek().is_some_and(|(_, next)| covers_day(*date, next, tz))
+        } else {
+            open.next();
+            false
+        };
         if covered && i > 0 {
             continue;
         }
@@ -2827,6 +2833,30 @@ pub(crate) mod tests {
             ";20261018:1700-20261019:1600;20261019:1700-20261020:1600"));
         assert_eq!(def.liquid_hours.as_deref(), Some(
             "20261018:CLOSED;20261019:0830-20261019:1600;20261020:0830-20261020:1600"));
+    }
+
+    #[test]
+    fn early_weekend_hours_do_not_conflict_with_synthetic_closed_days() {
+        // EARLY, US/Eastern: Wednesday evening, Thursday closed, then a
+        // Friday 20:00 to Sunday 21:00 session with Monday's trade date.
+        let sched = schedule("US/Eastern", &[
+            ("20261224-01:00:00", "20261224-02:00:00", "20261224", "T"),
+            ("20261226-01:00:00", "20261228-02:00:00", "20261228", "T"),
+        ]);
+        let mut def = ContractDefinition::default();
+        apply_schedule(&mut def, &sched, at("20261224-12:00:00"));
+        assert_eq!(def.trading_hours.as_deref(), Some(
+            "20261223:2000-20261223:2100;20261225:2000-20261227:2100"));
+        assert_eq!(def.liquid_hours, def.trading_hours);
+
+        let next_weekend = schedule("US/Eastern", &[
+            ("20261226-01:00:00", "20261228-02:00:00", "20261228", "T"),
+        ]);
+        apply_schedule(&mut def, &next_weekend, at("20261224-12:00:00"));
+        assert_eq!(def.trading_hours.as_deref(), Some(
+            "20261224:CLOSED;20261225:2000-20261227:2100"));
+        apply_schedule(&mut def, &next_weekend, at("20261227-12:00:00"));
+        assert_eq!(def.trading_hours.as_deref(), Some(";20261225:2000-20261227:2100"));
     }
 
     fn option_week() -> ContractSchedule {
