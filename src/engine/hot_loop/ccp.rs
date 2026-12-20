@@ -466,8 +466,9 @@ fn completed_row(parsed: &fix::FieldMap<'_>, account_id: &str, form_10_40: bool)
         account: { let a = get(1); if a.is_empty() { account_id.to_string() } else { a } },
         perm_id: perm_id_of(parsed),
         filled_quantity: num(14).unwrap_or(0.0),
-        outside_rth: flag(6433) || (flag(8534) && !form_10_40),
+        outside_rth: flag(6433) || flag(8620) || (flag(8534) && !form_10_40),
         include_overnight: flag(8534),
+        include_early: flag(8620),
         post_only: flag(6605),
         deactivate: flag(6521),
         clearing_intent: get(6419),
@@ -3227,17 +3228,21 @@ impl CcpState {
             // exceed the original order size (ibx#751).
             info.order.total_quantity = info.order.total_quantity.max(
                 info.order.filled_quantity + leaves_qty as f64 / QTY_SCALE as f64);
-            info.order.outside_rth |= previous.as_ref().is_some_and(|i| i.order.outside_rth);
-            // Sparse working/modify reports omit 8534 even for an overnight
-            // order (10.51 i196: 2079 -> 2085 and 2102 -> 2108). Keep only
-            // the same order's server-confirmed flag. A full status, explicit
-            // flag or changed TIF remains authoritative.
-            if !is_status_report && !parsed.contains_key(&8534)
+            // EARLY implies outside RTH only while that session is active.
+            info.order.outside_rth |= previous.as_ref().is_some_and(|i| i.order.outside_rth && !i.order.include_early);
+            // A sparse working/modify report may omit the session attribute
+            // (10.51 i196: 2079 -> 2085 and 2102 -> 2108). Carry only the
+            // same order's confirmed session; a full image, explicit flag
+            // or different TIF supersedes it.
+            if !is_status_report && !parsed.contains_key(&8534) && !parsed.contains_key(&8620)
                 && info.order.tif == "DAY"
-                && previous.as_ref().is_some_and(|old| old.order.include_overnight)
+                && let Some(old) = &previous
+                && (old.order.include_overnight || old.order.include_early)
             {
-                info.order.include_overnight = true;
-                info.order.tif = "OVERNIGHT + DAY".into();
+                info.order.include_overnight = old.order.include_overnight;
+                info.order.include_early = old.order.include_early;
+                info.order.outside_rth |= old.order.include_early;
+                info.order.tif.clone_from(&old.order.tif);
             }
             // Keep the live order's stateful display fields across sparse
             // reports. The pure history projector has no session state.
@@ -13759,6 +13764,29 @@ BUY 1 QQQ,SPY Combo
             let order = shared.orders.get_order_info(context.key_of(1586847597)).unwrap().order;
             assert!(!order.include_overnight);
             assert_eq!(order.tif, "DAY");
+        }
+    }
+
+    #[test]
+    fn early_session_is_confirmed_by_broker_and_preserved_only_on_sparse_updates() {
+        let (mut ccp, mut context, shared) = ord_status_test_state();
+        let mut frame = exec_report_frame(&[(39, "0"), (150, "0"), (40, "2"), (59, "0"), (8620, "1")]);
+        let (_, completed, _, _) = completed_row(&fix::field_view(&frame), "DU1", false);
+        assert!(completed.include_early && !completed.include_overnight && completed.outside_rth);
+        assert_eq!(completed.tif, "EARLY + DAY");
+        for (status, flag, expected) in [
+            ("3", Some("1"), true), ("0", None, true), ("0", Some("0"), false),
+            ("0", Some("1"), true), ("3", None, false),
+        ] {
+            frame.insert(20, status.into());
+            frame.remove(&8620);
+            if let Some(value) = flag { frame.insert(8620, value.into()); }
+            ccp.handle_exec_report(&fix::field_view(&frame), &mut context, &shared, &None, "DU1");
+            let order = shared.orders.get_order_info(42).unwrap().order;
+            assert_eq!(order.include_early, expected);
+            assert_eq!(order.outside_rth, expected);
+            assert!(!order.include_overnight);
+            assert_eq!(order.tif, if expected { "EARLY + DAY" } else { "DAY" });
         }
     }
 

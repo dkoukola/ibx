@@ -87,11 +87,12 @@ pub(super) fn project_report(
     let limit_price: f64 = parsed.get(&44).and_then(|s| s.parse().ok()).unwrap_or(0.0);
     let stop_px: f64 = parsed.get(&99).and_then(|s| s.parse().ok()).unwrap_or(0.0);
     let include_overnight = parsed.get(&8534).copied() == Some("1");
+    let include_early = parsed.get(&8620).copied() == Some("1");
     // The 10.51 reference reports outsideRth for a server-confirmed
     // includeOvernight order even when 6433 is absent (i196, 19/10/2026).
     // This also applies without a locally tracked submission after reconnect.
     let outside_rth = parsed.get(&6433).copied() == Some("1")
-        || (include_overnight && !form_10_40);
+        || include_early || (include_overnight && !form_10_40);
     let clearing_intent = parsed.get(&6419).map(|v| (*v).to_owned()).unwrap_or_default();
     let auto_cancel_date = parsed.get(&6596).map(|v| (*v).to_owned()).unwrap_or_default();
     let exec_exchange = parsed.get(&30).map(|v| (*v).to_owned()).unwrap_or_default();
@@ -270,6 +271,7 @@ pub(super) fn project_report(
         filled_quantity: cum_qty,
         outside_rth,
         include_overnight,
+        include_early,
         clearing_intent,
         auto_cancel_date,
         submitter: account_id.to_string(),

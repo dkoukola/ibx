@@ -423,6 +423,8 @@ pub struct Order {
     #[pyo3(get, set)]
     pub include_overnight: bool,
     #[pyo3(get, set)]
+    pub include_early: bool,
+    #[pyo3(get, set)]
     pub is_oms_container: bool,
     #[pyo3(get, set)]
     pub is_pegged_change_amount_decrease: bool,
@@ -663,6 +665,7 @@ impl Clone for Order {
             ignore_open_auction: self.ignore_open_auction,
             imbalance_only: self.imbalance_only,
             include_overnight: self.include_overnight,
+            include_early: self.include_early,
             is_oms_container: self.is_oms_container,
             is_pegged_change_amount_decrease: self.is_pegged_change_amount_decrease,
             lmt_price_offset: self.lmt_price_offset,
@@ -832,6 +835,7 @@ impl Default for Order {
             ignore_open_auction: false,
             imbalance_only: false,
             include_overnight: false,
+            include_early: false,
             is_oms_container: false,
             is_pegged_change_amount_decrease: false,
             lmt_price_offset: f64::MAX,
@@ -1271,6 +1275,10 @@ impl Order {
     fn get_include_overnight_alias(&self) -> bool { self.include_overnight }
     #[setter(includeOvernight)]
     fn set_include_overnight_alias(&mut self, v: bool) { self.include_overnight = v; }
+    #[getter(includeEarly)]
+    fn get_include_early_alias(&self) -> bool { self.include_early }
+    #[setter(includeEarly)]
+    fn set_include_early_alias(&mut self, v: bool) { self.include_early = v; }
     #[getter(isOmsContainer)]
     fn get_is_oms_container_alias(&self) -> bool { self.is_oms_container }
     #[setter(isOmsContainer)]
@@ -1861,6 +1869,7 @@ impl Order {
             ignore_open_auction: self.ignore_open_auction,
             imbalance_only: self.imbalance_only,
             include_overnight: self.include_overnight,
+            include_early: self.include_early,
             is_oms_container: self.is_oms_container,
             is_pegged_change_amount_decrease: self.is_pegged_change_amount_decrease,
             lmt_price_offset: self.lmt_price_offset,
@@ -2033,6 +2042,7 @@ impl Order {
             ignore_open_auction: o.ignore_open_auction,
             imbalance_only: o.imbalance_only,
             include_overnight: o.include_overnight,
+            include_early: o.include_early,
             is_oms_container: o.is_oms_container,
             is_pegged_change_amount_decrease: o.is_pegged_change_amount_decrease,
             lmt_price_offset: o.lmt_price_offset,

@@ -4759,20 +4759,22 @@ pub(crate) fn decode_tif(tif: u8) -> &'static str {
     match tif {
         b'0' => "DAY", b'1' => "GTC", b'2' => "OPG", b'3' => "IOC",
         b'4' => "FOK", b'5' => "GTX", b'6' => "GTD", b'8' => "AUC",
-        b'?' => "[INVALID]", b'b' => "OVERNIGHT + DAY", b'j' => "OVERNIGHT",
+        b'?' => "[INVALID]", b'b' => "OVERNIGHT + DAY", b'j' => "OVERNIGHT", b'l' => "EARLY + DAY",
         b'p' => "Minutes", crate::types::TIF_DTC => "DTC", _ => "???",
     }
 }
 
 /// The time-in-force code of an order report, as the reference reads it
 /// (ibx#307): DAY when the time in force is absent; else its first character,
-/// DTC for good-till-cancel with the DTC flag set, OVERNIGHT + DAY with the
-/// include-overnight flag set, else OVERNIGHT when the exchange is OVERNIGHT.
+/// DTC for good-till-cancel with the DTC flag set. EARLY + DAY (10.54)
+/// and OVERNIGHT + DAY (legacy) have distinct session attributes.
 pub(crate) fn report_tif(parsed: &fix::FieldMap<'_>) -> u8 {
     let Some(mut code) = parsed.get(&59).and_then(|s| s.bytes().next()) else { return b'0' };
     let flag = |tag: u32| parsed.get(&tag).copied() == Some("1");
     if code == b'1' && flag(6436) { code = crate::types::TIF_DTC; }
-    if flag(8534) {
+    if flag(8620) {
+        code = b'l';
+    } else if flag(8534) {
         code = b'b';
     } else if parsed.get(&6004).copied() == Some("OVERNIGHT") {
         code = b'j';

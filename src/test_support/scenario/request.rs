@@ -78,6 +78,7 @@ pub fn order_of(v: &Value) -> Order {
             "parentId" => o.parent_id = x.as_i64().unwrap(),
             "transmit" => o.transmit = x.as_bool().unwrap(),
             "includeOvernight" => o.include_overnight = x.as_bool().unwrap(),
+            "includeEarly" => o.include_early = x.as_bool().unwrap(),
             "orderComboLegs" => o.order_combo_legs = x.as_array().unwrap().iter()
                 .map(|l| if l["price"].is_null() { f64::MAX } else { num(&l["price"]) }).collect(),
             "smartComboRoutingParams" => o.smart_combo_routing_params = tags(x),

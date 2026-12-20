@@ -609,6 +609,8 @@ pub struct OrderAttrs {
     /// Work the order in the overnight session too (API includeOvernight),
     /// sent as an order attribute (ibx#467).
     pub include_overnight: bool,
+    /// Include the EARLY session on a SMART DAY order (API includeEarly, 10.54).
+    pub include_early: bool,
     /// The API duration in seconds of a GTD order, sent as an order
     /// attribute (ibx#688); None when not set.
     pub duration: Option<i32>,

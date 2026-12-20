@@ -212,6 +212,8 @@ pub struct Order {
     pub ignore_open_auction: bool,
     pub imbalance_only: bool,
     pub include_overnight: bool,
+    /// Include the EARLY session on a SMART DAY order (10.54). Not includeOvernight.
+    pub include_early: bool,
     pub is_oms_container: bool,
     pub is_pegged_change_amount_decrease: bool,
     pub lmt_price_offset: f64,
@@ -376,6 +378,7 @@ impl Default for Order {
             ignore_open_auction: false,
             imbalance_only: false,
             include_overnight: false,
+            include_early: false,
             is_oms_container: false,
             is_pegged_change_amount_decrease: false,
             lmt_price_offset: f64::MAX,
@@ -490,6 +493,7 @@ impl Order {
             // DAY (ibx#467).
             "OVERNIGHT" => b'j',
             "OVERNIGHT + DAY" => b'b',
+            "EARLY + DAY" => b'l',
             _ => b'0', // DAY
         }
     }
@@ -541,11 +545,13 @@ impl Order {
             // Unset (`i32::MAX`) is no minimum quantity.
             min_qty: if self.min_qty == i32::MAX { 0 } else { self.min_qty.max(0) as u32 },
             hidden: self.hidden,
-            tif_preset: self.tif.is_empty() && !self.include_overnight,
+            tif_preset: self.tif.is_empty() && !self.include_overnight && !self.include_early,
             after_lookup: Vec::new(),
             after_lookup_refused: false,
             zone_checks: Vec::new(),
-            outside_rth: self.outside_rth,
+            // A confirmed EARLY order shows outsideRth implicitly. A price
+            // change must not add a separate 6433 instruction.
+            outside_rth: self.outside_rth && !self.include_early,
             // A goodAfterTime that is not a date and time is left out, as
             // the reference leaves it out (ibx#594); a time alone is today's,
             // and no zone is the machine's (ibx#598).
@@ -592,6 +598,7 @@ impl Order {
             fa: [self.fa_group.clone(), self.fa_method.clone(), self.fa_percentage.clone(), self.model_code.clone(), self.account.clone()],
             reference_exchange: self.reference_exchange_id.clone(),
             include_overnight: self.include_overnight,
+            include_early: self.include_early,
             duration: (self.duration != i32::MAX).then_some(self.duration),
             // Set where the order is placed (`ClientCore::carry_kept_refusal`).
             kept_refusal: None,
@@ -730,6 +737,7 @@ impl Order {
             || !self.conditions.is_empty()
             // includeOvernight rides the attributes (ibx#467).
             || self.include_overnight
+            || self.include_early
             // The order attributes of ibx#607.
             || self.post_only
             || self.allow_pre_open

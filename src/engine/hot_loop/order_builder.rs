@@ -3358,7 +3358,7 @@ pub(crate) fn reference_rank(tag: u32) -> u16 {
         111 => 80,
         110 => 81,
         6135 => 82,
-        8534 => 83,
+        8534 | 8620 => 83,
         6207 => 84,
         6636 => 85,
         168 => 86,
@@ -3868,6 +3868,7 @@ fn modify_fields(
     // includeOvernight, restated on a replace (ibx#604; the reference 10.51,
     // paper, 19/10/2026 overnight).
     if attrs.include_overnight { f.push((8534, "1".to_string())); }
+    if attrs.include_early { f.push((8620, "1".to_string())); }
     f.push((6122, "c".to_string()));
     // The bracket key, restated on every replace (ibx#248), as the
     // reference.
@@ -6842,7 +6843,7 @@ fn computed_trail_limit_offset(kind: crate::types::OrderKind, side: Option<Side>
 /// OVERNIGHT and OVERNIGHT + DAY as DAY, as the reference (ibx#467).
 fn tif_str(tif: u8) -> String {
     if tif == crate::types::TIF_DTC { return "1".to_string(); }
-    if matches!(tif, b'j' | b'b') { return "0".to_string(); }
+    if matches!(tif, b'j' | b'b' | b'l') { return "0".to_string(); }
     let b = [tif];
     std::str::from_utf8(&b).unwrap_or("0").to_string()
 }
@@ -6903,6 +6904,10 @@ fn push_extended_attrs(
     // 28/09/2026, ibx#467).
     if attrs.include_overnight {
         fields.push((8534, "1".to_string()));
+    }
+    // Gateway 10.54: includeEarly is distinct from includeOvernight.
+    if attrs.include_early {
+        fields.push((8620, "1".to_string()));
     }
     // Customer account and professional customer, as the reference's order
     // attributes; the account config check keeps them to accounts that
@@ -7951,6 +7956,22 @@ mod tests {
             stop_loss: Box::new(leg(11, 90 * P, b'1', "stop")),
             take_profit: take_profit.then(|| Box::new(leg(12, 110 * P, b'1', "profit"))),
         }
+    }
+
+    #[test]
+    fn early_session_is_only_sent_on_the_requested_bracket_leg() {
+        let mut request = protected_bracket(true);
+        if let OrderRequest::SubmitProtectedBracket { entry, .. } = &mut request {
+            entry.attrs.include_early = true;
+        }
+        let frames = wire_frames(request, 3);
+        assert_eq!(tag(&frames[0], 8620), Some("1"));
+        assert_eq!(tag(&frames[0], 59), Some("0"));
+        for frame in &frames[1..] {
+            assert_eq!(tag(frame, 8620), None);
+            assert_eq!(tag(frame, 59), Some("1"));
+        }
+        assert!(frames.iter().all(|f| tag(f, 8534).is_none()));
     }
 
     #[test]
@@ -11587,6 +11608,30 @@ mod tests {
         assert!(pegged_type_check(&req(K::TrailLit { price: P, trail: P, percent: false, trail_stop_price: 0 })).is_none());
     }
 
+    #[test]
+    fn early_day_uses_its_own_attribute_for_new_and_replace() {
+        use crate::client_core::ClientCore;
+        let order = crate::api::types::Order {
+            action: "BUY".into(), total_quantity: 1.0, order_type: "LMT".into(), lmt_price: 1.0,
+            tif: "DAY".into(), include_early: true, ..Default::default()
+        };
+        assert_eq!(ClientCore::held_tif(&order), "EARLY + DAY");
+        assert!(ClientCore::modify_tif_refusal(&order, "EARLY + DAY", false).is_none());
+        assert!(ClientCore::modify_tif_refusal(&order, "DAY", false).is_some());
+        assert!(ClientCore::modify_tif_refusal(&order, "OVERNIGHT + DAY", false).is_some());
+        let new = wire_tags(api_request(&order, 86));
+        assert_eq!(tag(&new, 100), Some("BEST"));
+        let reported = crate::api::types::Order { outside_rth: true, tif: "EARLY + DAY".into(), ..order };
+        let replace = replace_fields(86, Side::Buy, 1, crate::types::OrderKind::Limit { price: 2 * P },
+            reported.tif_byte(), reported.attrs());
+        for frame in [new, replace] {
+            assert_eq!(tag(&frame, 59), Some("0"));
+            assert_eq!(tag(&frame, 8620), Some("1"));
+            assert_eq!(tag(&frame, 8534), None);
+            assert_eq!(tag(&frame, 6433), None);
+        }
+    }
+
     // ibx#467 (captured 28/09/2026 in the overnight session, SPY BUY 1 LMT
     // 600 SMART, account masked): OVERNIGHT and OVERNIGHT + DAY go out as
     // a DAY order; DAY with includeOvernight adds the overnight attribute.
@@ -13577,6 +13622,7 @@ mod tests {
             display_size: num(111).map_or(0, |v| v as i32),
             hidden: get(6135) == Some("1"),
             include_overnight: get(8534) == Some("1"),
+            include_early: get(8620) == Some("1"),
             what_if: get(6091) == Some("1"),
             trigger_method: num(6115).map_or(0, |v| v as i32),
             discretionary_amt: num(9813).unwrap_or(0.0),

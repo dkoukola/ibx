@@ -2639,6 +2639,7 @@ pub(crate) const PRICE_VARIATION: (i64, &str) = (110, "The price does not confor
 /// The API's overnight time-in-force values (ibx#467).
 const TIF_OVERNIGHT: &str = "OVERNIGHT";
 const TIF_OVERNIGHT_DAY: &str = "OVERNIGHT + DAY";
+const TIF_EARLY_DAY: &str = "EARLY + DAY";
 
 /// An API price field with its unset value (the maximum double) read as 0.
 fn aux_or_zero(v: f64) -> f64 {
@@ -5633,7 +5634,7 @@ impl ClientCore {
         }
         // Kept with the time in force the reference reports for it, which
         // a modify must restate (ibx#467).
-        let restated = order.tif.is_empty() && !order.include_overnight;
+        let restated = order.tif.is_empty() && !order.include_overnight && !order.include_early;
         order.tif = Self::held_tif(&order).to_string();
         self.note_order_id(order_id);
         let mut orders = self.open_orders.lock().unwrap();
@@ -8588,7 +8589,10 @@ impl ClientCore {
             return Some(refusal);
         }
         let day = order.tif.is_empty() || order.tif == "DAY";
-        if !TIF_TEXTS.contains(&order.tif.as_str()) || (order.include_overnight && !day && !form_10_40) {
+        if order.include_early && order.include_overnight {
+            return refuse("includeEarly and includeOvernight cannot be combined");
+        }
+        if !TIF_TEXTS.contains(&order.tif.as_str()) || (!day && (order.include_early || (order.include_overnight && !form_10_40))) {
             return Some((10052, format!("Invalid time in force:{}", order.tif)));
         }
         // The duration and the end time (ibx#688; the reference 10.51,
@@ -8824,7 +8828,7 @@ impl ClientCore {
             .map(|tv| (tv.tag.as_str(), tv.value.as_str())).collect();
         // An overnight order: the overnight exchanges, or includeOvernight
         //.
-        let overnight = matches!(exchange, "OVERNIGHT" | "IBEOS") || order.include_overnight;
+        let overnight = matches!(exchange, "OVERNIGHT" | "IBEOS") || order.include_overnight || order.include_early;
         reference.algo_refusal(&order.algo_strategy, &values, overnight, warnings)
     }
 
@@ -9493,6 +9497,7 @@ impl ClientCore {
     /// as is.
     pub fn held_tif(order: &ApiOrder) -> &str {
         match order.tif.as_str() {
+            "" | "DAY" if order.include_early => TIF_EARLY_DAY,
             "" | "DAY" | TIF_OVERNIGHT_DAY if order.include_overnight => TIF_OVERNIGHT_DAY,
             "" | TIF_OVERNIGHT | TIF_OVERNIGHT_DAY => "DAY",
             other => other,
@@ -9511,9 +9516,13 @@ impl ClientCore {
         // DAY: no change on 10.51 (ibx#604; the reference 10.51, paper,
         // 19/10/2026 overnight: the modify sent); 10.40 refused it (captured
         // 28/09/2026).
-        let compared = if new == "DAY" && order.include_overnight && !form_10_40 { TIF_OVERNIGHT_DAY } else { new };
-        let overnight = |t: &str| t == TIF_OVERNIGHT || t == TIF_OVERNIGHT_DAY;
-        (compared != held && (overnight(new) || overnight(held))).then(|| {
+        let compared = match new {
+            "DAY" if order.include_early => TIF_EARLY_DAY,
+            "DAY" if order.include_overnight && !form_10_40 => TIF_OVERNIGHT_DAY,
+            _ => new,
+        };
+        let overnight = |t: &str| matches!(t, TIF_OVERNIGHT | TIF_OVERNIGHT_DAY | TIF_EARLY_DAY);
+        (compared != held && (overnight(compared) || overnight(held))).then(|| {
             (462, format!("Order modify failed. Cannot change to the new Time in Force.{}", new))
         })
     }
@@ -9574,7 +9583,7 @@ impl ClientCore {
             // an order preset set (ibx#660; the reference 10.51, paper,
             // 13/10/2026: a modify with none of an order held as GTC goes
             // out GTC).
-            tif: if order.tif.is_empty() && !order.include_overnight {
+            tif: if order.tif.is_empty() && !order.include_overnight && !order.include_early {
                 ApiOrder { tif: working.tif.clone(), ..Default::default() }.tif_byte()
             } else {
                 order.tif_byte()
